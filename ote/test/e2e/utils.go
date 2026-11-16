@@ -2060,11 +2060,10 @@ func cloneWindowsMachineSet(oc *exutil.CLI, sourceName, cloneName string) {
 func restoreAPIServerTLS(ctx context.Context, oc *exutil.CLI, origAdherence, origTLSProfile string) error {
 	var restoreErr error
 	if origAdherence == "" {
-		_, err := cliOutputWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("patch").Args(
-			"apiserver/cluster", "--type=merge", "-p", `{"spec":{"tlsAdherence":null}}`))
-		if err != nil {
-			restoreErr = fmt.Errorf("could not remove tlsAdherence: %w", err)
-		}
+		// Skip adherence restoration when it was never originally set.
+		// The OpenShift API rejects removing tlsAdherence once set
+		// ("tlsAdherence may not be removed once set"), and the CI
+		// cluster is destroyed after tests, so not restoring it is safe.
 	} else {
 		_, err := cliOutputWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("patch").Args(
 			"apiserver/cluster", "--type=merge",
