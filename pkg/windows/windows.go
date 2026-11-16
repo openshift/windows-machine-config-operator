@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -233,7 +234,7 @@ func getFilesToTransfer(platform *config.PlatformType) map[string]string {
 		payload.ContainerdPath:                 ContainerdDir,
 		payload.HcsshimPath:                    ContainerdDir,
 		payload.ContainerdConfPath:             ContainerdDir,
-		payload.TLSConfPath:                    TLSDir,
+		payload.WindowsExporterWebConfigPath:   TLSDir,
 		payload.NetworkConfigurationScript:     remoteDir,
 	}
 
@@ -270,6 +271,8 @@ type Windows interface {
 	// to the Windows VM if it is not present or if it has the incorrect contents. The remote directory is created if it
 	// does not exist.
 	EnsureFile(*payload.CompressedFileInfo, string) error
+	// EnsureFileWithContext closes this instance's connection if the context expires during EnsureFile.
+	EnsureFileWithContext(context.Context, *payload.CompressedFileInfo, string) error
 	// EnsureFileContent ensures the given filename and content exists within the specified directory on the Windows VM.
 	// The content will be copied to the Windows VM if the file is not present or has incorrect contents. The remote
 	// directory is created if it does not exist.
@@ -432,6 +435,29 @@ func (vm *windows) EnsureFileContent(contents []byte, filename string, remoteDir
 	return nil
 }
 
+func (vm *windows) EnsureFileWithContext(ctx context.Context, file *payload.CompressedFileInfo, remoteDir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		if err := vm.Close(); err != nil {
+			vm.log.Error(err, "error closing canceled file transfer connection")
+		}
+	})
+	defer func() {
+		if !stop() {
+			<-closed
+		}
+	}()
+	err := vm.EnsureFile(file, remoteDir)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 func (vm *windows) EnsureFile(file *payload.CompressedFileInfo, remoteDir string) error {
 	// Only copy the file to the Windows VM if it does not already exist wth the desired content
 	compressedFileName := filepath.Base(file.Path)
@@ -503,6 +529,145 @@ func (vm *windows) FileExists(path, checksum string) (bool, error) {
 func (vm *windows) ReplaceDir(files map[string][]byte, remoteDir string) error {
 	vm.log.V(1).Info("overwriting", "remote destination dir", remoteDir, "number of files", len(files))
 
+	// Fast path: skip the overwrite entirely when every file already has the
+	// expected content. This avoids the window where files are temporarily
+	// absent (which can crash services that read them, e.g. the
+	// windows-exporter reading TLS certs via GetConfigForClient).
+	if vm.allFilesMatch(files, remoteDir) {
+		vm.log.V(1).Info("all files already match, skipping overwrite", "remote dir", remoteDir)
+		return nil
+	}
+
+	// Files differ — use an atomic-rename pattern to minimise the window
+	// during which the directory contents are absent. Write new files to a
+	// staging directory, rename the old dir out of the way, rename the
+	// staging dir into place, then remove the old dir. Directory renames on
+	// Windows are not fully atomic but reduce the gap from multiple SSH
+	// round-trips (seconds) to a single rename (microseconds).
+	if err := vm.replaceDirAtomic(files, remoteDir); err != nil {
+		vm.log.V(1).Info("atomic replace failed, falling back to destructive replace",
+			"remote dir", remoteDir, "error", err)
+		return vm.replaceDirDestructive(files, remoteDir)
+	}
+	return nil
+}
+
+// allFilesMatch returns true if every file in the map already exists on the
+// remote VM at remoteDir with matching SHA256 content, and the remote
+// directory contains exactly the same number of files (no stale extras).
+// Returns false on any error or mismatch so the caller proceeds with the
+// overwrite.
+func (vm *windows) allFilesMatch(files map[string][]byte, remoteDir string) bool {
+	for name, content := range files {
+		remotePath := remoteDir + "\\" + name
+		checksum := fmt.Sprintf("%x", sha256.Sum256(content))
+		exists, err := vm.FileExists(remotePath, checksum)
+		if err != nil || !exists {
+			return false
+		}
+	}
+	// Verify that the remote directory does not contain extra files (e.g.
+	// stale artifacts from a previous configuration). Without this check,
+	// a remote dir with matching local files plus additional stale files
+	// would be treated as up-to-date.
+	remoteCount, err := vm.countFilesInDir(remoteDir)
+	if err != nil {
+		return false
+	}
+	return remoteCount == len(files)
+}
+
+// countFilesInDir returns the number of files in the given remote Windows
+// directory. Returns an error if the directory does not exist or the count
+// cannot be determined.
+func (vm *windows) countFilesInDir(remoteDir string) (int, error) {
+	cmd := fmt.Sprintf("(Get-ChildItem -Path '%s' -File | Measure-Object).Count", remoteDir)
+	out, err := vm.Run(cmd, true)
+	if err != nil {
+		return 0, fmt.Errorf("error counting files in %s: %w", remoteDir, err)
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return 0, fmt.Errorf("error parsing file count from %q: %w", out, err)
+	}
+	return count, nil
+}
+
+// replaceDirAtomic writes files to a staging directory, then renames
+// old → old.bak, staging → target, and removes old.bak. This keeps the
+// target directory present (with either old or new content) at all times,
+// preventing services from seeing a missing cert/key file.
+func (vm *windows) replaceDirAtomic(files map[string][]byte, remoteDir string) error {
+	stagingDir := remoteDir + ".new"
+	backupDir := remoteDir + ".old"
+
+	// Clean up any leftover staging/backup dirs from a prior failed attempt
+	for _, d := range []string{stagingDir, backupDir} {
+		if out, err := vm.Run(rmDirCmd(d), true); err != nil {
+			return fmt.Errorf("unable to remove leftover dir %s, out: %s: %w", d, out, err)
+		}
+	}
+
+	// Create staging dir and write new files into it
+	if out, err := vm.Run(mkdirCmd(stagingDir), false); err != nil {
+		return fmt.Errorf("unable to create staging dir %s, out: %s: %w", stagingDir, out, err)
+	}
+	sftpClient, err := vm.interact.createSFTPClient()
+	if err != nil {
+		return fmt.Errorf("failed to create SFTP client: %w", err)
+	}
+	defer func() {
+		if err := sftpClient.Close(); err != nil {
+			vm.log.Error(err, "error closing SFTP connection")
+		}
+	}()
+	if err := vm.interact.transferFiles(sftpClient, files, stagingDir); err != nil {
+		// Clean up staging dir on failure
+		_, _ = vm.Run(rmDirCmd(stagingDir), true)
+		return fmt.Errorf("unable to transfer files to staging dir: %w", err)
+	}
+
+	// Rename: target → backup (may not exist on first bootstrap)
+	renameCmd := fmt.Sprintf(
+		"if (Test-Path '%s') { Rename-Item -Path '%s' -NewName '%s' -Force }",
+		remoteDir, remoteDir, windowsPathBase(backupDir))
+	if out, err := vm.Run(renameCmd, true); err != nil {
+		// Clean up staging dir and return error
+		_, _ = vm.Run(rmDirCmd(stagingDir), true)
+		return fmt.Errorf("unable to rename %s to backup, out: %s: %w", remoteDir, out, err)
+	}
+
+	// Rename: staging → target
+	renameCmd = fmt.Sprintf("Rename-Item -Path '%s' -NewName '%s' -Force",
+		stagingDir, windowsPathBase(remoteDir))
+	if out, err := vm.Run(renameCmd, true); err != nil {
+		// Restore from backup
+		restoreCmd := fmt.Sprintf(
+			"if (Test-Path '%s') { Rename-Item -Path '%s' -NewName '%s' -Force }",
+			backupDir, backupDir, windowsPathBase(remoteDir))
+		if restoreOut, restoreErr := vm.Run(restoreCmd, true); restoreErr != nil {
+			vm.log.Error(restoreErr, "failed to restore backup dir after staging rename failure",
+				"backup", backupDir, "output", restoreOut)
+		}
+		if cleanOut, cleanErr := vm.Run(rmDirCmd(stagingDir), true); cleanErr != nil {
+			vm.log.Error(cleanErr, "failed to remove staging dir after staging rename failure",
+				"staging", stagingDir, "output", cleanOut)
+		}
+		return fmt.Errorf("unable to rename staging to %s, out: %s: %w", remoteDir, out, err)
+	}
+
+	// Clean up backup dir (best-effort)
+	if cleanOut, cleanErr := vm.Run(rmDirCmd(backupDir), true); cleanErr != nil {
+		vm.log.Error(cleanErr, "failed to remove backup dir after successful replace",
+			"backup", backupDir, "output", cleanOut)
+	}
+	return nil
+}
+
+// replaceDirDestructive is the original destructive replace: remove the
+// directory, recreate it, and transfer files. Used as a fallback when the
+// atomic rename approach fails.
+func (vm *windows) replaceDirDestructive(files map[string][]byte, remoteDir string) error {
 	if out, err := vm.Run(rmDirCmd(remoteDir), true); err != nil {
 		return fmt.Errorf("unable to remove directory %s, out: %s, err: %s", remoteDir, out, err)
 	}
@@ -524,6 +689,17 @@ func (vm *windows) ReplaceDir(files map[string][]byte, remoteDir string) error {
 		return err
 	}
 	return nil
+}
+
+// windowsPathBase returns the last component of a Windows path, using
+// backslash as the separator. This is needed because filepath.Base uses the
+// host OS separator (forward slash on Linux), which does not correctly split
+// Windows paths like "C:\k\tls\certs.old" when WMCO runs on Linux.
+func windowsPathBase(p string) string {
+	if i := strings.LastIndex(p, `\`); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 func (vm *windows) Run(cmd string, psCmd bool) (string, error) {
