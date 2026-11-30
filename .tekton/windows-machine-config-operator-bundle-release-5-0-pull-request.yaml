@@ -366,7 +366,7 @@ spec:
       - name: CACHI2_ARTIFACT
         value: $(tasks.prefetch-dependencies.results.CACHI2_ARTIFACT)
       - name: TARGET_DIRS
-        value: $(params.sast-target-dirs)
+        value: build,docs/vsphere_ci,hack,ote/hack,pkg,test
       runAfter:
       - build-container
       taskRef:
