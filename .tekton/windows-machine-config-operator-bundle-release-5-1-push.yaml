@@ -349,7 +349,7 @@ spec:
       - name: SOURCE_ARTIFACT
         value: $(tasks.prefetch-dependencies.results.SOURCE_ARTIFACT)
       - name: TARGET_DIRS
-        value: $(params.sast-target-dirs)
+        value: build,docs/vsphere_ci,hack,ote/hack,pkg,test
       runAfter:
       - build-container
       taskRef:
