@@ -414,12 +414,12 @@ if [ -n "$ACTION" ]; then
 fi
 
 # Retrieves the Cloud Provider for the OpenShift Cluster
-platform="$(oc get infrastructure cluster -ojsonpath={.spec.platformSpec.type})"
+platform="$(oc get infrastructure cluster -ojsonpath='{.spec.platformSpec.type}')"
 
 # Gets the Infrastructure Id for the cluster like `pmahajan-azure-68p9l-gv45m`
 infraID="$(oc get -o jsonpath='{.status.infrastructureName}{"\n"}' infrastructure cluster)"
 
-linuxWorkerSpec=$(oc get machines -n openshift-machine-api -l machine.openshift.io/cluster-api-machine-role=worker -ojsonpath={.items[0].spec})
+linuxWorkerSpec=$(oc get machines -n openshift-machine-api -l machine.openshift.io/cluster-api-machine-role=worker -ojsonpath='{.items[0].spec}')
 
 # Creates/deletes a MachineSet for Cloud Provider
 case "$platform" in
