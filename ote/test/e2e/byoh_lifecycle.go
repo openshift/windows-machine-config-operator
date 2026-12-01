@@ -435,19 +435,42 @@ func (f *suppliedBYOHLifecycle) prepareForRegistration(ctx context.Context) erro
 	return nil
 }
 
+// registrationConfigMap returns the live windows-instances ConfigMap after validating that
+// it is still the object this lifecycle owns.
+func (f *suppliedBYOHLifecycle) registrationConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
+	if err := f.authority(ctx); err != nil {
+		return nil, err
+	}
+	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if cm.UID != f.instances.UID {
+		return nil, fmt.Errorf("registration owner changed; refusing update")
+	}
+	if owner := cm.Annotations[lifecycleOwner]; owner != "" && owner != f.owner {
+		return nil, fmt.Errorf("registration ownership changed; refusing update")
+	}
+	return cm, nil
+}
+
+// registrationPresent reports whether the supplied host is still registered. It is used to
+// distinguish a deconfiguration failure before withdrawal from one after withdrawal.
+func (f *suppliedBYOHLifecycle) registrationPresent(ctx context.Context) (bool, error) {
+	cm, err := f.registrationConfigMap(ctx)
+	if err != nil {
+		return false, err
+	}
+	return cm.Data[f.address] != "", nil
+}
+
 // deconfigure removes the registration and waits for WMCO to delete the Node. It is
 // resumable: an earlier attempt may already have removed the registration, in which case
 // the host is no longer required to be configured and only the Node-removal wait repeats.
 func (f *suppliedBYOHLifecycle) deconfigure(ctx context.Context) error {
-	if err := f.authority(ctx); err != nil {
-		return err
-	}
-	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	cm, err := f.registrationConfigMap(ctx)
 	if err != nil {
 		return err
-	}
-	if cm.UID != f.instances.UID {
-		return fmt.Errorf("registration owner changed; refusing update")
 	}
 	if _, registered := cm.Data[f.address]; registered {
 		if err := f.assertHostConfigured(ctx); err != nil {
@@ -457,9 +480,6 @@ func (f *suppliedBYOHLifecycle) deconfigure(ctx context.Context) error {
 			return err
 		}
 	} else {
-		if owner := cm.Annotations[lifecycleOwner]; owner != "" && owner != f.owner {
-			return fmt.Errorf("registration ownership changed; refusing update")
-		}
 		// Keep the cached registration equal to the live one so reset can detect changes.
 		f.instances = cm
 	}
