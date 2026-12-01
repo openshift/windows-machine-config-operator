@@ -44,6 +44,7 @@ function update_libraries() {
   go get -u=patch k8s.io/cloud-provider
   go get -u=patch k8s.io/kubectl
   go get -u=patch k8s.io/kubelet
+  go get -u=patch k8s.io/kubernetes
   go get -u=patch sigs.k8s.io/controller-runtime
   go mod tidy
   go mod vendor
