@@ -540,6 +540,39 @@ func TestSuppliedBYOHDeconfigureRequiresConfiguredHostBeforeRemoval(t *testing.T
 	}
 }
 
+func TestSuppliedBYOHRegistrationPresent(t *testing.T) {
+	f, _ := lifecycleFixture(t)
+	ctx := context.Background()
+
+	present, err := f.registrationPresent(ctx)
+	require.NoError(t, err)
+	if !present {
+		t.Fatal("registered host was reported as absent")
+	}
+
+	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(instances.Data, f.address)
+	instances.Annotations[lifecycleOwner] = f.owner
+	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.instances = updated
+
+	present, err = f.registrationPresent(ctx)
+	require.NoError(t, err)
+	if present {
+		t.Fatal("withdrawn registration was reported as present")
+	}
+
+	updated.Annotations[lifecycleOwner] = "foreign"
+	if _, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.registrationPresent(ctx); err == nil {
+		t.Fatal("foreign ownership was not rejected")
+	}
+}
+
 func TestBYOHLifecycleOptIn(t *testing.T) {
 	for _, test := range []struct {
 		name, suite string
