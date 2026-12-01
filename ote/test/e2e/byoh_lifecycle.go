@@ -435,12 +435,33 @@ func (f *suppliedBYOHLifecycle) prepareForRegistration(ctx context.Context) erro
 	return nil
 }
 
+// deconfigure removes the registration and waits for WMCO to delete the Node. It is
+// resumable: an earlier attempt may already have removed the registration, in which case
+// the host is no longer required to be configured and only the Node-removal wait repeats.
 func (f *suppliedBYOHLifecycle) deconfigure(ctx context.Context) error {
-	if err := f.assertHostConfigured(ctx); err != nil {
+	if err := f.authority(ctx); err != nil {
 		return err
 	}
-	if err := f.setRegistration(ctx, false); err != nil {
+	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	if err != nil {
 		return err
+	}
+	if cm.UID != f.instances.UID {
+		return fmt.Errorf("registration owner changed; refusing update")
+	}
+	if _, registered := cm.Data[f.address]; registered {
+		if err := f.assertHostConfigured(ctx); err != nil {
+			return err
+		}
+		if err := f.setRegistration(ctx, false); err != nil {
+			return err
+		}
+	} else {
+		if owner := cm.Annotations[lifecycleOwner]; owner != "" && owner != f.owner {
+			return fmt.Errorf("registration ownership changed; refusing update")
+		}
+		// Keep the cached registration equal to the live one so reset can detect changes.
+		f.instances = cm
 	}
 	return f.reset(ctx)
 }
