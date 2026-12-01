@@ -500,6 +500,46 @@ func TestSuppliedBYOHCleanupContract(t *testing.T) {
 	}
 }
 
+func TestSuppliedBYOHDeconfigureResumesAfterRegistrationRemoved(t *testing.T) {
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// Simulate an earlier attempt that removed the registration and then failed while
+	// waiting for WMCO to delete the Node. The host is already deconfigured at this point.
+	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(instances.Data, f.address)
+	instances.Annotations[lifecycleOwner] = f.owner
+	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.instances = updated
+
+	f.checkHost = func(context.Context, string) (string, error) {
+		t.Fatal("configured-state probe must not run after the registration is removed")
+		return "", nil
+	}
+	require.NoError(t, client.CoreV1().Nodes().Delete(ctx, f.node.Name, metav1.DeleteOptions{}))
+
+	require.NoError(t, f.deconfigure(ctx))
+	if f.node != nil {
+		t.Fatal("deconfigure did not observe Node removal")
+	}
+}
+
+func TestSuppliedBYOHDeconfigureRequiresConfiguredHostBeforeRemoval(t *testing.T) {
+	f, _ := lifecycleFixture(t)
+	f.checkHost = func(context.Context, string) (string, error) {
+		return "", errors.New("services stopped")
+	}
+
+	require.Error(t, f.deconfigure(context.Background()))
+	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(context.Background(), suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	if cm.Data[f.address] == "" {
+		t.Fatal("registration removed before the host was confirmed configured")
+	}
+}
+
 func TestBYOHLifecycleOptIn(t *testing.T) {
 	for _, test := range []struct {
 		name, suite string
