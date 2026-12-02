@@ -12,6 +12,7 @@
 [submodule "windows_exporter"]
 	path = windows_exporter
 	url = https://github.com/openshift/prometheus-community-windows_exporter
+	branch = release-5.2
 [submodule "kubelet"]
 	path = kubelet
 	url = https://github.com/openshift/kubernetes
@@ -19,11 +20,11 @@
 [submodule "containerd"]
 	path = containerd
 	url = https://github.com/openshift/containerd
-	branch = release-5.1
+	branch = release-5.2
 [submodule "hcsshim"]
 	path = hcsshim
 	url = https://github.com/openshift/hcsshim
-	branch = release-5.1
+	branch = release-5.2
 [submodule "cloud-provider-azure"]
 	path = cloud-provider-azure
 	url = https://github.com/openshift/cloud-provider-azure
@@ -31,7 +32,7 @@
 [submodule "csi-proxy"]
 	path = csi-proxy
 	url = https://github.com/openshift/csi-proxy
-	branch = release-5.1
+	branch = release-5.2
 [submodule "cloud-provider-aws"]
 	path = cloud-provider-aws
 	url = https://github.com/openshift/cloud-provider-aws
