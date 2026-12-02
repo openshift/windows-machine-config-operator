@@ -18,6 +18,7 @@ import (
 
 	g "github.com/onsi/ginkgo/v2"
 	o "github.com/onsi/gomega"
+	"github.com/openshift-eng/openshift-tests-extension/pkg/images"
 	compat_otp "github.com/openshift/origin/test/extended/util/compat_otp"
 	"github.com/tidwall/gjson"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -3041,6 +3042,8 @@ spec:
 		if !ok {
 			image = windowsDebugImage
 		}
+		resolvedImage := images.LocationFor(image)
+		g.GinkgoWriter.Printf("OTE mirror smoke: original=%q resolved=%q rewritten=%t\n", image, resolvedImage, resolvedImage != image)
 
 		namespace := "winc-74760"
 		defer deleteProject(oc, namespace)
@@ -3069,7 +3072,7 @@ spec:
 		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
 			Name:             windowsWorkloads,
 			Namespace:        namespace,
-			Image:            image,
+			Image:            resolvedImage,
 			ImagePullSecret:  "pull-secret",
 			MultilineCommand: true,
 		})
