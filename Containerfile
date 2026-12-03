@@ -190,7 +190,7 @@ RUN test "$(cat /etc/crypto-policies/state/current)" = "DEFAULT:PQ"
 
 # This block contains standard Red Hat container labels
 LABEL name="openshift4-wincw/windows-machine-config-rhel9-operator" \
-    cpe="cpe:/a:redhat:windows_machine_config:11.1::el9" \
+    cpe="cpe:/a:redhat:windows_machine_config:11.2::el9" \
     License="ASL 2.0" \
     io.k8s.display-name="Windows Machine Config Operator" \
     io.k8s.description="Windows Machine Config Operator" \
@@ -222,7 +222,7 @@ RUN  /usr/local/bin/user_setup
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
 
 # Used to tag the released image. Should be a semver.
-LABEL version="v11.1.0"
-LABEL release="v11.1.0"
+LABEL version="v11.2.0"
+LABEL release="v11.2.0"
 
 USER ${USER_UID}
