@@ -435,12 +435,53 @@ func (f *suppliedBYOHLifecycle) prepareForRegistration(ctx context.Context) erro
 	return nil
 }
 
+// registrationConfigMap returns the live windows-instances ConfigMap after validating that
+// it is still the object this lifecycle owns.
+func (f *suppliedBYOHLifecycle) registrationConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
+	if err := f.authority(ctx); err != nil {
+		return nil, err
+	}
+	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if cm.UID != f.instances.UID {
+		return nil, fmt.Errorf("registration owner changed; refusing update")
+	}
+	if owner := cm.Annotations[lifecycleOwner]; owner != "" && owner != f.owner {
+		return nil, fmt.Errorf("registration ownership changed; refusing update")
+	}
+	return cm, nil
+}
+
+// registrationPresent reports whether the supplied host is still registered. It is used to
+// distinguish a deconfiguration failure before withdrawal from one after withdrawal.
+func (f *suppliedBYOHLifecycle) registrationPresent(ctx context.Context) (bool, error) {
+	cm, err := f.registrationConfigMap(ctx)
+	if err != nil {
+		return false, err
+	}
+	return cm.Data[f.address] != "", nil
+}
+
+// deconfigure removes the registration and waits for WMCO to delete the Node. It is
+// resumable: an earlier attempt may already have removed the registration, in which case
+// the host is no longer required to be configured and only the Node-removal wait repeats.
 func (f *suppliedBYOHLifecycle) deconfigure(ctx context.Context) error {
-	if err := f.assertHostConfigured(ctx); err != nil {
+	cm, err := f.registrationConfigMap(ctx)
+	if err != nil {
 		return err
 	}
-	if err := f.setRegistration(ctx, false); err != nil {
-		return err
+	if _, registered := cm.Data[f.address]; registered {
+		if err := f.assertHostConfigured(ctx); err != nil {
+			return err
+		}
+		if err := f.setRegistration(ctx, false); err != nil {
+			return err
+		}
+	} else {
+		// Keep the cached registration equal to the live one so reset can detect changes.
+		f.instances = cm
 	}
 	return f.reset(ctx)
 }
@@ -469,6 +510,14 @@ func (f *suppliedBYOHLifecycle) register(ctx context.Context) error {
 	if _, err := f.checkHost(ctx, lifecycleConfiguredCommand); err != nil {
 		return err
 	}
+	node, err := f.core.Nodes().Get(ctx, f.node.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("re-read selected Node after the configured-state probe: %w", err)
+	}
+	if node.UID != f.node.UID || !suppliedNodeReady(node) {
+		return fmt.Errorf("selected Node changed or is no longer Ready after the configured-state probe")
+	}
+	f.node = node
 	e2e.Logf("BYOH lifecycle: host %s is configured with new Ready Node UID %s", f.address, f.node.UID)
 	return nil
 }
