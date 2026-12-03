@@ -284,7 +284,27 @@ spec:
         - name: name
           value: roxctl-scan
         - name: bundle
-          value: quay.io/konflux-ci/tekton-catalog/task-roxctl-scan:0.2@sha256:35ac967f28a43abf819139a01e4dd9938a4fb73141d5fa9315535b6a223b9590
+          value: quay.io/konflux-ci/tekton-catalog/task-roxctl-scan:0.2@sha256:db239b1508bb821097cce6ca7e6fe17c1cf2bd0da7e1f30a2081fc79a4d7f561
+        - name: kind
+          value: task
+        resolver: bundles
+      when:
+      - input: $(params.skip-checks)
+        operator: in
+        values:
+        - 'false'
+    - name: fixed-rhsa-check
+      params:
+      - name: rhsas-found
+        value: $(tasks.roxctl-scan.results.ACS_RHSAS)
+      runAfter:
+      - roxctl-scan
+      taskRef:
+        params:
+        - name: name
+          value: fixed-rhsa-check
+        - name: bundle
+          value: quay.io/konflux-ci/tekton-catalog/task-fixed-rhsa-check:0.1@sha256:aa8b27c3e9c324efa5473f6f302d0589a596d48ce7a1df4be3378a881e8d9ac0
         - name: kind
           value: task
         resolver: bundles
