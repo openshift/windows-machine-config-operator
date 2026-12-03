@@ -1,0 +1,31 @@
+{
+  "profile": {
+    "cipher": "AES-128",
+    "s2k": "ProtonMail go-crypto v1.5.2 default iterated S2K",
+    "integrity": "MDC",
+    "aead": false,
+    "armor_type": "ENCRYPTED DATA",
+    "annotation_marker": "<wmcoMarker>"
+  },
+  "legacy_writer": "golang.org/x/crypto/openpgp v0.1.0-deprecated",
+  "current_writer": "github.com/ProtonMail/go-crypto v1.5.2",
+  "passphrase_file": "passphrase.txt",
+  "plaintext_file": "plaintext.txt",
+  "fixtures": [
+    {
+      "name": "legacy fully tagged armor",
+      "file": "legacy-full.asc",
+      "sha256": "559c704fb03f9a1b077887e67c85061f552846adb1d768f87718ba2e37d83119"
+    },
+    {
+      "name": "legacy trimmed annotation representation",
+      "file": "legacy-trimmed.txt",
+      "sha256": "543317f8fc00041551ff497626efb0919b4f851a2bf26e9b40e679c685fa4fb9"
+    },
+    {
+      "name": "current trimmed annotation representation",
+      "file": "current-trimmed.txt",
+      "sha256": "147ec3887bc4a5413066fb7924a792a9d842dc258e7dcb3dd3abbea42b49af03"
+    }
+  ]
+}

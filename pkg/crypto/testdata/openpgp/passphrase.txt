@@ -1,0 +1,1 @@
+synthetic-openpgp-passphrase-v1
