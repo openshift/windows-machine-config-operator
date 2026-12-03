@@ -2,17 +2,26 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/aes"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/openpgp"
-	"golang.org/x/crypto/openpgp/armor"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestEncryptDecrypt(t *testing.T) {
@@ -235,3 +244,330 @@ func generateBuggyEncryptedString(plaintext string, key []byte) (string, error) 
 
 	return string(msgBuffer.Bytes()), nil
 }
+
+type compatibilityFixtureMetadata struct {
+	PassphraseFile string `json:"passphrase_file"`
+	PlaintextFile  string `json:"plaintext_file"`
+	Fixtures       []struct {
+		Name   string `json:"name"`
+		File   string `json:"file"`
+		SHA256 string `json:"sha256"`
+	} `json:"fixtures"`
+}
+
+func TestHistoricalCompatibilityFixtures(t *testing.T) {
+	metadataBytes, err := os.ReadFile("testdata/openpgp/fixtures.json")
+	require.NoError(t, err)
+
+	var metadata compatibilityFixtureMetadata
+	require.NoError(t, json.Unmarshal(metadataBytes, &metadata))
+	require.NotEmpty(t, metadata.Fixtures)
+
+	passphrase, err := os.ReadFile("testdata/openpgp/" + metadata.PassphraseFile)
+	require.NoError(t, err)
+	expectedPlaintext, err := os.ReadFile("testdata/openpgp/" + metadata.PlaintextFile)
+	require.NoError(t, err)
+
+	for _, fixture := range metadata.Fixtures {
+		t.Run(fixture.Name, func(t *testing.T) {
+			fixtureBytes, err := os.ReadFile("testdata/openpgp/" + fixture.File)
+			require.NoError(t, err)
+
+			digest := sha256.Sum256(fixtureBytes)
+			require.Equal(t, fixture.SHA256, hex.EncodeToString(digest[:]))
+
+			plaintext, err := DecryptFromJSONString(string(fixtureBytes), passphrase)
+			require.NoError(t, err)
+			assert.Equal(t, string(expectedPlaintext), plaintext)
+		})
+	}
+}
+
+func TestAnnotationRepresentation(t *testing.T) {
+	const username = "Administrator_01"
+	passphrase := []byte("synthetic-openpgp-passphrase-v1\n")
+
+	encrypted, err := EncryptToJSONString(username, passphrase)
+	require.NoError(t, err)
+	require.Contains(t, encrypted, wmcoMarker)
+	require.NotContains(t, encrypted, "\n")
+	require.NotContains(t, encrypted, startTag)
+	require.NotContains(t, encrypted, endTag)
+
+	plaintext, err := DecryptFromJSONString(encrypted, passphrase)
+	require.NoError(t, err)
+	assert.Equal(t, username, plaintext)
+}
+
+func TestExactPrivateKeyBytesAreThePassphrase(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	pkcs1PEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	opensshBlock, err := ssh.MarshalPrivateKey(key, "synthetic compatibility key")
+	require.NoError(t, err)
+	opensshPEM := pem.EncodeToMemory(opensshBlock)
+	require.NotEqual(t, string(pkcs1PEM), string(opensshPEM))
+
+	const username = "Administrator_01"
+	pkcs1Ciphertext, err := EncryptToJSONString(username, pkcs1PEM)
+	require.NoError(t, err)
+	plaintext, err := DecryptFromJSONString(pkcs1Ciphertext, pkcs1PEM)
+	require.NoError(t, err)
+	assert.Equal(t, username, plaintext)
+
+	_, err = DecryptFromJSONString(pkcs1Ciphertext, opensshPEM)
+	require.Error(t, err, "different PEM encodings must not decrypt")
+
+	opensshCiphertext, err := EncryptToJSONString(username, opensshPEM)
+	require.NoError(t, err)
+	_, err = DecryptFromJSONString(opensshCiphertext, pkcs1PEM)
+	require.Error(t, err, "different PEM encodings must not decrypt")
+}
+
+func TestDecryptRejectsNonSymmetricMessages(t *testing.T) {
+	passphrase := []byte("synthetic-openpgp-passphrase-v1\n")
+	entity, err := openpgp.NewEntity("synthetic", "", "compatibility@example.test", nil)
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name    string
+		message string
+	}{
+		{
+			name:    "signed-only message",
+			message: signedOnlyMessage(t, entity, passphrase),
+		},
+		{
+			name:    "public-key encrypted message",
+			message: publicKeyEncryptedMessage(t, entity, passphrase),
+		},
+		{
+			name:    "symmetrically encrypted and signed message",
+			message: symmetricEncryptedSignedMessage(t, entity, passphrase),
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			plaintext, err := decrypt(test.message, passphrase)
+			require.Error(t, err)
+			assert.Empty(t, plaintext)
+		})
+	}
+}
+
+func TestDecryptRejectsMalformedAndUnauthenticatedMessages(t *testing.T) {
+	passphrase, err := os.ReadFile("testdata/openpgp/passphrase.txt")
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name    string
+		message string
+	}{
+		{
+			name:    "random armor body",
+			message: armorMessage(t, []byte("not an openpgp message")),
+		},
+		{
+			name:    "tampered ciphertext",
+			message: mutateCurrentFixture(t, func(body []byte) []byte { body[len(body)/2] ^= 1; return body }),
+		},
+		{
+			name:    "truncated ciphertext",
+			message: mutateCurrentFixture(t, func(body []byte) []byte { return body[:len(body)-10] }),
+		},
+		{
+			name:    "missing integrity protection",
+			message: unauthenticatedSymmetricMessage(t, passphrase),
+		},
+		{
+			name:    "AEAD encrypted message",
+			message: aeadSymmetricMessage(t, passphrase),
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			plaintext, err := decrypt(test.message, passphrase)
+			require.Error(t, err)
+			assert.Empty(t, plaintext)
+		})
+	}
+}
+
+func TestCloseBodyPropagatesCloseError(t *testing.T) {
+	require.Error(t, closeBody(failingCloseReader{}))
+}
+
+func TestDecryptRejectsOversizedPlaintext(t *testing.T) {
+	passphrase := []byte("synthetic-openpgp-passphrase-v1\n")
+	plaintext := strings.Repeat("A", maxPlaintextSize+1)
+
+	encrypted, err := EncryptToJSONString(plaintext, passphrase)
+	require.NoError(t, err)
+
+	output, err := DecryptFromJSONString(encrypted, passphrase)
+	require.Error(t, err)
+	assert.Empty(t, output)
+}
+
+func FuzzDecryptFromJSONString(f *testing.F) {
+	fixture, err := os.ReadFile("testdata/openpgp/current-trimmed.txt")
+	require.NoError(f, err)
+	passphrase, err := os.ReadFile("testdata/openpgp/passphrase.txt")
+	require.NoError(f, err)
+
+	f.Add(string(fixture), passphrase)
+	f.Add("not-an-armor-block", []byte("wrong-passphrase"))
+	f.Add("", []byte{})
+
+	f.Fuzz(func(t *testing.T, encrypted string, key []byte) {
+		plaintext, err := DecryptFromJSONString(encrypted, key)
+		if err == nil {
+			require.LessOrEqual(t, len(plaintext), maxPlaintextSize)
+		}
+	})
+}
+
+func signedOnlyMessage(t *testing.T, entity *openpgp.Entity, plaintext []byte) string {
+	t.Helper()
+
+	message := bytes.NewBuffer(nil)
+	writer, err := openpgp.Sign(message, entity, nil, nil)
+	require.NoError(t, err)
+	_, err = writer.Write(plaintext)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	return armorMessage(t, message.Bytes())
+}
+
+func publicKeyEncryptedMessage(t *testing.T, entity *openpgp.Entity, plaintext []byte) string {
+	t.Helper()
+
+	message := bytes.NewBuffer(nil)
+	writer, err := openpgp.Encrypt(message, []*openpgp.Entity{entity}, nil, nil, nil)
+	require.NoError(t, err)
+	_, err = writer.Write(plaintext)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	return armorMessage(t, message.Bytes())
+}
+
+func symmetricEncryptedSignedMessage(t *testing.T, entity *openpgp.Entity, passphrase []byte) string {
+	t.Helper()
+
+	config := &packet.Config{DefaultCipher: packet.CipherAES128}
+	message := bytes.NewBuffer(nil)
+	sessionKey, err := packet.SerializeSymmetricKeyEncrypted(message, passphrase, config)
+	require.NoError(t, err)
+	encryptedWriter, err := packet.SerializeSymmetricallyEncrypted(message, packet.CipherAES128, false,
+		packet.CipherSuite{Cipher: packet.CipherAES128}, sessionKey, config)
+	require.NoError(t, err)
+	signedWriter, err := openpgp.Sign(encryptedWriter, entity, nil, nil)
+	require.NoError(t, err)
+	_, err = signedWriter.Write([]byte("synthetic-user\n"))
+	require.NoError(t, err)
+	require.NoError(t, signedWriter.Close())
+	require.NoError(t, encryptedWriter.Close())
+	return armorMessage(t, message.Bytes())
+}
+
+func unauthenticatedSymmetricMessage(t *testing.T, passphrase []byte) string {
+	t.Helper()
+
+	config := &packet.Config{DefaultCipher: packet.CipherAES128}
+	keyPackets := bytes.NewBuffer(nil)
+	sessionKey, err := packet.SerializeSymmetricKeyEncrypted(keyPackets, passphrase, config)
+	require.NoError(t, err)
+
+	literalBuffer := bytes.NewBuffer(nil)
+	literalWriter, err := packet.SerializeLiteral(nopWriteCloser{literalBuffer}, false, "", 0)
+	require.NoError(t, err)
+	_, err = literalWriter.Write([]byte("synthetic-user\n"))
+	require.NoError(t, err)
+	require.NoError(t, literalWriter.Close())
+
+	block, err := aes.NewCipher(sessionKey)
+	require.NoError(t, err)
+	iv := make([]byte, block.BlockSize())
+	_, err = rand.Read(iv)
+	require.NoError(t, err)
+	stream, prefix := packet.NewOCFBEncrypter(block, iv, packet.OCFBResync)
+	encryptedLiteral := make([]byte, literalBuffer.Len())
+	stream.XORKeyStream(encryptedLiteral, literalBuffer.Bytes())
+
+	encryptedBody := append(prefix, encryptedLiteral...)
+	require.Less(t, len(encryptedBody), 192)
+	message := append(keyPackets.Bytes(), 0xc9, byte(len(encryptedBody)))
+	message = append(message, encryptedBody...)
+	return armorMessage(t, message)
+}
+
+func aeadSymmetricMessage(t *testing.T, passphrase []byte) string {
+	t.Helper()
+
+	encoder, message := newArmorEncoder(t)
+	config := &packet.Config{
+		DefaultCipher: packet.CipherAES128,
+		AEADConfig:    &packet.AEADConfig{},
+	}
+	writer, err := openpgp.SymmetricallyEncrypt(encoder, passphrase, nil, config)
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("synthetic-user\n"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	require.NoError(t, encoder.Close())
+	return message.String()
+}
+
+func armorMessage(t *testing.T, message []byte) string {
+	t.Helper()
+
+	encoder, buffer := newArmorEncoder(t)
+	_, err := encoder.Write(message)
+	require.NoError(t, err)
+	require.NoError(t, encoder.Close())
+	return buffer.String()
+}
+
+func newArmorEncoder(t *testing.T) (io.WriteCloser, *bytes.Buffer) {
+	t.Helper()
+
+	buffer := bytes.NewBuffer(nil)
+	encoder, err := armor.Encode(buffer, tag, nil)
+	require.NoError(t, err)
+	return encoder, buffer
+}
+
+func mutateCurrentFixture(t *testing.T, mutate func([]byte) []byte) string {
+	t.Helper()
+
+	fixture, err := os.ReadFile("testdata/openpgp/current-trimmed.txt")
+	require.NoError(t, err)
+	message := strings.ReplaceAll(string(fixture), wmcoMarker, "\n")
+	if !strings.HasPrefix(message, startTag) {
+		message = startTag + "\n\n" + message + "\n" + endTag
+	}
+
+	block, err := armor.Decode(strings.NewReader(message))
+	require.NoError(t, err)
+	body, err := io.ReadAll(block.Body)
+	require.NoError(t, err)
+	return armorMessage(t, mutate(body))
+}
+
+type nopWriteCloser struct {
+	io.Writer
+}
+
+func (nopWriteCloser) Close() error { return nil }
+
+type failingCloseReader struct{}
+
+func (failingCloseReader) Read(_ []byte) (int, error) { return 0, io.EOF }
+
+func (failingCloseReader) Close() error { return fmt.Errorf("synthetic close failure") }
