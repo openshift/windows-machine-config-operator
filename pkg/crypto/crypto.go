@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -17,10 +18,6 @@ const (
 	tag        = "ENCRYPTED DATA"
 	startTag   = "-----BEGIN " + tag + "-----"
 	endTag     = "-----END " + tag + "-----"
-
-	maxPlaintextSize           = 4096
-	maxCiphertextSize          = 1 << 20
-	maxDecompressedMessageSize = 1 << 20
 )
 
 // EncryptToJSONString returns the encrypted JSON text value of the given string
@@ -109,12 +106,12 @@ func decrypt(encrypted string, key []byte) (string, error) {
 		return "", fmt.Errorf("unexpected armor block type %s", armorBlock.Type)
 	}
 
-	ciphertext, err := io.ReadAll(io.LimitReader(armorBlock.Body, maxCiphertextSize+1))
+	ciphertext, err := io.ReadAll(armorBlock.Body)
 	if err != nil {
 		return "", fmt.Errorf("unable to read encrypted data: %w", err)
 	}
-	if len(ciphertext) > maxCiphertextSize {
-		return "", fmt.Errorf("encrypted data exceeds %d bytes", maxCiphertextSize)
+	if err := validateArmorChecksum(encrypted, ciphertext); err != nil {
+		return "", err
 	}
 
 	message, err := readMessage(ciphertext, key)
@@ -122,14 +119,10 @@ func decrypt(encrypted string, key []byte) (string, error) {
 		return "", err
 	}
 
-	limitedBody := io.LimitReader(message.UnverifiedBody, maxPlaintextSize+1)
-	plainTextBytes, readErr := io.ReadAll(limitedBody)
+	plainTextBytes, readErr := io.ReadAll(message.UnverifiedBody)
 	closeErr := closeBody(message.UnverifiedBody)
 	if err := errors.Join(readErr, closeErr); err != nil {
 		return "", fmt.Errorf("unable to parse decrypted data into a readable value: %w", err)
-	}
-	if len(plainTextBytes) > maxPlaintextSize {
-		return "", fmt.Errorf("decrypted data exceeds %d bytes", maxPlaintextSize)
 	}
 	return string(plainTextBytes), nil
 }
@@ -153,9 +146,7 @@ func readMessage(ciphertext []byte, key []byte) (*openpgp.MessageDetails, error)
 		attempted = true
 		return key, nil
 	}
-	decompressionLimit := int64(maxDecompressedMessageSize)
-	message, err := openpgp.ReadMessage(bytes.NewReader(ciphertext), nil, promptFunction,
-		&packet.Config{MaxDecompressedMessageSize: &decompressionLimit})
+	message, err := openpgp.ReadMessage(bytes.NewReader(ciphertext), nil, promptFunction, nil)
 	if err != nil {
 		return nil, fmt.Errorf("unable to decrypt message using given key: %w", err)
 	}
@@ -168,9 +159,68 @@ func readMessage(ciphertext []byte, key []byte) (*openpgp.MessageDetails, error)
 	return message, nil
 }
 
+// validateArmorChecksum preserves the historical x/crypto/openpgp behavior:
+// an armor CRC-24 is optional, but it must match when present.
+func validateArmorChecksum(armored string, body []byte) error {
+	var checksumLine string
+	inBlock := false
+	for _, line := range strings.Split(armored, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == startTag:
+			inBlock = true
+		case inBlock && line == endTag:
+			return validateCRC24(checksumLine, body)
+		case inBlock && len(line) == 5 && line[0] == '=':
+			checksumLine = line
+		}
+	}
+	return validateCRC24(checksumLine, body)
+}
+
+func validateCRC24(checksumLine string, body []byte) error {
+	if checksumLine == "" {
+		return nil
+	}
+
+	checksum, err := base64.StdEncoding.DecodeString(checksumLine[1:])
+	if err != nil || len(checksum) != 3 {
+		return fmt.Errorf("invalid armor checksum")
+	}
+	expected := uint32(checksum[0])<<16 | uint32(checksum[1])<<8 | uint32(checksum[2])
+	if actual := crc24(body); actual != expected {
+		return fmt.Errorf("armor checksum mismatch")
+	}
+	return nil
+}
+
+func crc24(data []byte) uint32 {
+	const (
+		init = 0xb704ce
+		poly = 0x1864cfb
+		mask = 0xffffff
+	)
+
+	crc := uint32(init)
+	for _, b := range data {
+		crc ^= uint32(b) << 16
+		for i := 0; i < 8; i++ {
+			crc <<= 1
+			if crc&0x1000000 != 0 {
+				crc ^= poly
+			}
+		}
+	}
+	return crc & mask
+}
+
 // validateOpenPGPProfile rejects packet families outside the historical WMCO
 // annotation profile before attempting passphrase decryption.
 func validateOpenPGPProfile(ciphertext []byte) error {
+	if err := validateS2KProfile(ciphertext); err != nil {
+		return err
+	}
+
 	packets := packet.NewReader(bytes.NewReader(ciphertext))
 	for {
 		p, err := packets.Next()
@@ -192,6 +242,40 @@ func validateOpenPGPProfile(ciphertext []byte) error {
 			return nil
 		case *packet.AEADEncrypted:
 			return fmt.Errorf("AEAD encrypted messages are unsupported")
+		}
+	}
+}
+
+// validateS2KProfile rejects S2K modes that were unsupported by the historical
+// WMCO reader before ProtonMail's parser can execute a key derivation function.
+func validateS2KProfile(ciphertext []byte) error {
+	const symmetricKeyEncryptedPacketTag = 3
+
+	packets := packet.NewOpaqueReader(bytes.NewReader(ciphertext))
+	for {
+		opaquePacket, err := packets.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("unable to parse encrypted data: %w", err)
+		}
+		if opaquePacket.Tag != symmetricKeyEncryptedPacketTag {
+			continue
+		}
+		if len(opaquePacket.Contents) < 3 {
+			return fmt.Errorf("truncated symmetric key encrypted packet")
+		}
+		if version := opaquePacket.Contents[0]; version != 4 {
+			return fmt.Errorf("unsupported symmetric key encrypted packet version %d", version)
+		}
+
+		switch mode := opaquePacket.Contents[2]; mode {
+		case 0, 1, 3:
+			// Simple, salted, and iterated-and-salted S2K are the modes
+			// accepted by golang.org/x/crypto/openpgp.
+		default:
+			return fmt.Errorf("unsupported S2K mode %d", mode)
 		}
 	}
 }

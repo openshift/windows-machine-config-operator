@@ -267,6 +267,44 @@ func TestEquivalentSSHKeysSharePublicKeyHash(t *testing.T) {
 		nodeconfig.CreatePubKeyHashAnnotation(alternateSigner.PublicKey()))
 }
 
+func TestUpdateUserDataSkipsReencodedPrivateKey(t *testing.T) {
+	ctx := context.Background()
+	signer, originalKey := newTestSSHKey(t)
+	alternateKey := reencodeTestSSHKey(t, originalKey)
+	alternateSigner, err := ssh.ParsePrivateKey(alternateKey)
+	require.NoError(t, err)
+
+	encryptedUsername, err := operatorcrypto.EncryptToJSONString("byoh-user", originalKey)
+	require.NoError(t, err)
+	publicKeyHash := nodeconfig.CreatePubKeyHashAnnotation(signer.PublicKey())
+	node := newTestWindowsNode("byoh-node", "10.0.0.1", map[string]string{BYOHLabel: "true"})
+	node.Annotations = map[string]string{
+		UsernameAnnotation:              encryptedUsername,
+		nodeconfig.PubKeyHashAnnotation: publicKeyHash,
+	}
+
+	instances := &core.ConfigMap{
+		ObjectMeta: meta.ObjectMeta{Name: "windows-instances", Namespace: "test"},
+		Data:       map[string]string{"10.0.0.1": "username=byoh-user"},
+	}
+	privateKey := newTestPrivateKeySecret("test", alternateKey)
+	expectedSecret := newUserDataSecret(cluster.MachineAPINamespace, "updated-user-data")
+	r := newTestSecretReconciler(node, instances, privateKey, expectedSecret)
+	r.watchNamespace = "test"
+
+	require.NoError(t, r.updateUserData(ctx, alternateSigner, expectedSecret))
+
+	updatedNode := &core.Node{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKey{Name: "byoh-node"}, updatedNode))
+	assert.Equal(t, encryptedUsername, updatedNode.Annotations[UsernameAnnotation])
+	assert.Equal(t, publicKeyHash, updatedNode.Annotations[nodeconfig.PubKeyHashAnnotation])
+
+	_, err = operatorcrypto.DecryptFromJSONString(updatedNode.Annotations[UsernameAnnotation], originalKey)
+	require.NoError(t, err)
+	_, err = operatorcrypto.DecryptFromJSONString(updatedNode.Annotations[UsernameAnnotation], alternateKey)
+	require.Error(t, err)
+}
+
 func newTestSSHKey(t *testing.T) (ssh.Signer, []byte) {
 	t.Helper()
 

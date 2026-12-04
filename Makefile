@@ -231,6 +231,10 @@ imports: ## Organize imports in go files using goio
 unit:
 	hack/unit.sh ${GO_MOD_FLAGS}
 
+.PHONY: legacy-compat
+legacy-compat:
+	go test -tags legacy -mod=mod ./pkg/crypto
+
 .PHONY: community-bundle
 community-bundle:
 	hack/community/generate.sh ${WMCO_VERSION} ${ARTIFACT_DIR}

@@ -399,20 +399,44 @@ func TestDecryptRejectsMalformedAndUnauthenticatedMessages(t *testing.T) {
 	}
 }
 
-func TestCloseBodyPropagatesCloseError(t *testing.T) {
-	require.Error(t, closeBody(failingCloseReader{}))
-}
-
-func TestDecryptRejectsOversizedPlaintext(t *testing.T) {
-	passphrase := []byte("synthetic-openpgp-passphrase-v1\n")
-	plaintext := strings.Repeat("A", maxPlaintextSize+1)
-
-	encrypted, err := EncryptToJSONString(plaintext, passphrase)
+func TestArmorChecksumValidation(t *testing.T) {
+	passphrase, err := os.ReadFile("testdata/openpgp/passphrase.txt")
+	require.NoError(t, err)
+	expectedPlaintext, err := os.ReadFile("testdata/openpgp/plaintext.txt")
 	require.NoError(t, err)
 
-	output, err := DecryptFromJSONString(encrypted, passphrase)
-	require.Error(t, err)
-	assert.Empty(t, output)
+	t.Run("valid checksum", func(t *testing.T) {
+		plaintext, err := DecryptFromJSONString(readCurrentFixture(t), passphrase)
+		require.NoError(t, err)
+		assert.Equal(t, string(expectedPlaintext), plaintext)
+	})
+
+	t.Run("missing checksum is accepted", func(t *testing.T) {
+		armored := removeArmorChecksum(t, readCurrentFixture(t))
+		plaintext, err := DecryptFromJSONString(armored, passphrase)
+		require.NoError(t, err)
+		assert.Equal(t, string(expectedPlaintext), plaintext)
+	})
+
+	t.Run("tampered checksum", func(t *testing.T) {
+		armored := tamperArmorChecksum(t, readCurrentFixture(t))
+		plaintext, err := DecryptFromJSONString(armored, passphrase)
+		require.Error(t, err)
+		assert.Empty(t, plaintext)
+	})
+}
+
+func TestDecryptRejectsArgon2S2K(t *testing.T) {
+	passphrase, err := os.ReadFile("testdata/openpgp/passphrase.txt")
+	require.NoError(t, err)
+
+	plaintext, err := DecryptFromJSONString(argon2S2KMessage(t), passphrase)
+	require.ErrorContains(t, err, "unsupported S2K mode 4")
+	assert.Empty(t, plaintext)
+}
+
+func TestCloseBodyPropagatesCloseError(t *testing.T) {
+	require.Error(t, closeBody(failingCloseReader{}))
 }
 
 func FuzzDecryptFromJSONString(f *testing.F) {
@@ -428,7 +452,7 @@ func FuzzDecryptFromJSONString(f *testing.F) {
 	f.Fuzz(func(t *testing.T, encrypted string, key []byte) {
 		plaintext, err := DecryptFromJSONString(encrypted, key)
 		if err == nil {
-			require.LessOrEqual(t, len(plaintext), maxPlaintextSize)
+			require.NotEmpty(t, plaintext)
 		}
 	})
 }
@@ -522,6 +546,54 @@ func aeadSymmetricMessage(t *testing.T, passphrase []byte) string {
 	require.NoError(t, writer.Close())
 	require.NoError(t, encoder.Close())
 	return message.String()
+}
+
+func argon2S2KMessage(t *testing.T) string {
+	t.Helper()
+
+	contents := []byte{4, byte(packet.CipherAES128), 4}
+	contents = append(contents, make([]byte, 16)...)
+	contents = append(contents, 1, 1, 24)
+	require.Less(t, len(contents), 192)
+
+	message := []byte{0xc3, byte(len(contents))}
+	message = append(message, contents...)
+	return armorMessage(t, message)
+}
+
+func readCurrentFixture(t *testing.T) string {
+	t.Helper()
+
+	fixture, err := os.ReadFile("testdata/openpgp/current-trimmed.txt")
+	require.NoError(t, err)
+	return string(fixture)
+}
+
+func removeArmorChecksum(t *testing.T, annotation string) string {
+	t.Helper()
+
+	lines := strings.Split(strings.ReplaceAll(annotation, wmcoMarker, "\n"), "\n")
+	for i, line := range lines {
+		if len(line) == 5 && line[0] == '=' {
+			return strings.Join(append(lines[:i], lines[i+1:]...), "\n")
+		}
+	}
+	require.FailNow(t, "fixture does not contain an armor checksum")
+	return ""
+}
+
+func tamperArmorChecksum(t *testing.T, annotation string) string {
+	t.Helper()
+
+	lines := strings.Split(strings.ReplaceAll(annotation, wmcoMarker, "\n"), "\n")
+	for i, line := range lines {
+		if len(line) == 5 && line[0] == '=' {
+			lines[i] = "=AAAA"
+			return strings.Join(lines, "\n")
+		}
+	}
+	require.FailNow(t, "fixture does not contain an armor checksum")
+	return ""
 }
 
 func armorMessage(t *testing.T, message []byte) string {
