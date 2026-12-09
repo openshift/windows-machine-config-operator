@@ -322,7 +322,7 @@ func TestEnsureInstanceIsUpToDateWebConfigPath(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "update failure in webconfig path is best-effort (no error returned)",
+			name: "update failure in webconfig path returns error for requeue",
 			info: &instance.Info{
 				Node: &core.Node{
 					ObjectMeta: meta.ObjectMeta{
@@ -336,7 +336,8 @@ func TestEnsureInstanceIsUpToDateWebConfigPath(t *testing.T) {
 			},
 			updateErr:        fmt.Errorf("ssh connection refused"),
 			wantUpdateCalled: true,
-			wantErr:          false,
+			wantErr:          true,
+			errSubstr:        "ssh connection refused",
 			wantSHA:          "stale-sha", // unchanged on failure
 		},
 	}
