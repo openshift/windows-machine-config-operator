@@ -143,8 +143,17 @@ func main() {
 	// Gate TLS profile enforcement on the adherence policy. WMCO was not previously honoring the
 	// cluster TLS profile, so per the centralized TLS config enhancement (StrictAllComponents mode)
 	// it should only enforce when ShouldHonorClusterTLSProfile returns true.
+	//
+	// Two concerns are gated on this policy:
+	// 1. honorMetricsServerTLS: apply the TLS profile to the WMCO metrics server
+	// 2. honorWebConfigTLS: generate a TLS-aware webconfig for windows-exporter
+	// Both are derived from the same adherence check, but kept separate for
+	// clarity and to allow future independent control.
+	honorClusterTLS := libgocrypto.ShouldHonorClusterTLSProfile(tlsAdherence)
+	honorMetricsServerTLS := honorClusterTLS
+	honorWebConfigTLS := honorClusterTLS
 	var metricsServerTLSOpts []func(*tls.Config)
-	if libgocrypto.ShouldHonorClusterTLSProfile(tlsAdherence) {
+	if honorMetricsServerTLS {
 		tlsConfigFn, unsupportedCiphers, err := tlspkg.NewTLSConfigFromProfile(tlsProfile)
 		if err != nil {
 			setupLog.Error(err, "failed to create TLS configuration from profile")
@@ -197,6 +206,33 @@ func main() {
 		windows.HNSPSModule, windows.CniConfDir+"\\cni.conf"); err != nil {
 		setupLog.Error(err, "unable to generate CNI config script")
 		os.Exit(1)
+	}
+	unsupportedWebConfigCiphers, err := payload.PopulateWindowsExporterWebConfig(tlsProfile, honorWebConfigTLS)
+	if err != nil {
+		// Fall back to a base webconfig (cert + key only, no TLS profile
+		// enforcement on the exporter) so the operator does not crash-loop
+		// when the cluster TLS profile has no supported ciphers or curves.
+		// The TLS profile watcher will trigger a pod restart when the admin
+		// corrects the profile.
+		// Log the rejected TLS settings before they are overwritten by the
+		// fallback retry, so operators can diagnose why the profile was rejected.
+		setupLog.Error(err, "unable to generate windows-exporter webconfig from TLS profile, falling back to base config",
+			"rejectedMinVersion", tlsProfile.MinTLSVersion,
+			"rejectedCiphers", tlsProfile.Ciphers,
+			"unsupportedCiphersAndCurves", unsupportedWebConfigCiphers)
+		honorWebConfigTLS = false
+		unsupportedWebConfigCiphers, err = payload.PopulateWindowsExporterWebConfig(tlsProfile, false)
+		if err != nil {
+			setupLog.Error(err, "unable to generate base windows-exporter webconfig")
+			os.Exit(1)
+		}
+	}
+	setupLog.Info("windows-exporter webconfig generated",
+		"honorTLSProfile", honorWebConfigTLS,
+		"webConfigSHA", payload.GetWebConfigSHA())
+	if len(unsupportedWebConfigCiphers) > 0 {
+		setupLog.Info("some cipher suites or curve preferences are not supported for the windows-exporter webconfig and will be ignored",
+			"unsupportedSettings", unsupportedWebConfigCiphers)
 	}
 
 	// Become the leader before proceeding
