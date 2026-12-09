@@ -266,7 +266,8 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		servicesCMData, err := getLatestServicesCMData(oc)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
-		for _, svcName := range []string{"kubelet", "kube-proxy", "csi-proxy"} {
+		// kubelet and kube-proxy are wrapped with kube-log-runner on this branch, matching master.
+		for _, svcName := range []string{"kubelet", "kube-proxy"} {
 			g.By(fmt.Sprintf("Verify %s service command includes kube-log-runner", svcName))
 			svcCmd := getServiceCommand(servicesCMData, svcName)
 			o.Expect(svcCmd).NotTo(o.BeEmpty(), "%s service not found in services ConfigMap", svcName)
@@ -277,10 +278,23 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 			e2e.Logf("%s service command: %s", svcName, svcCmd)
 		}
 
-		g.By("Verify csi-proxy logs to stderr so kube-log-runner captures and rotates its output")
-		csiProxyArgs := strings.Fields(getServiceCommand(servicesCMData, "csi-proxy"))
-		o.Expect(csiProxyArgs).To(o.ContainElement("-logtostderr"),
-			"csi-proxy should log to stderr for kube-log-runner to rotate its output, not -logtostderr=false")
+		// Operator-support adjustment (why the master contract is not migrated here):
+		// master asserts kube-log-runner wrapping for csi-proxy because operator
+		// commit 379f73bb1 ("Adds kube-log-runner support for csi-proxy") moved
+		// csi-proxy to stderr capture by the runner. That commit is operator code
+		// (pkg/services/services.go) and is not part of this branch's operator;
+		// a test-only backport must not carry operator changes, so this spec asserts
+		// what this operator produces: csi-proxy logging directly to a glog file
+		// with glog's built-in rotation. If 379f73bb1 is ever backported to the
+		// operator on this branch, restore the master assertions here.
+		g.By("Verify csi-proxy logs to a glog file on this branch")
+		csiProxyCmd := getServiceCommand(servicesCMData, "csi-proxy")
+		o.Expect(csiProxyCmd).NotTo(o.BeEmpty(), "csi-proxy service not found in services ConfigMap")
+		o.Expect(csiProxyCmd).Should(o.ContainSubstring("-log_file="),
+			"csi-proxy should log to a glog file on this branch")
+		o.Expect(csiProxyCmd).NotTo(o.ContainSubstring("kube-log-runner"),
+			"csi-proxy is not wrapped with kube-log-runner on this branch")
+		e2e.Logf("csi-proxy service command: %s", csiProxyCmd)
 	})
 
 	// author: jfrancoa@redhat.com
