@@ -13,6 +13,7 @@ import (
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -188,6 +189,7 @@ func TestEnsureInstancesAreUpToDateContinuesOnFailure(t *testing.T) {
 			client:         fakeClient,
 			log:            logr.Discard(),
 			watchNamespace: watchNamespace,
+			recorder:       record.NewFakeRecorder(10),
 			// clusterServiceCIDR is intentionally empty so each
 			// ensureInstanceIsUpToDate call fails at NewNodeConfig with
 			// a CIDR validation error. This gives predictable failures
@@ -259,6 +261,7 @@ func TestReconcileNodesDeconfiguresDespiteUpdateFailure(t *testing.T) {
 			client:         fakeClient,
 			log:            logr.Discard(),
 			watchNamespace: watchNamespace,
+			recorder:       record.NewFakeRecorder(10),
 		},
 	}
 
@@ -300,8 +303,12 @@ func TestReconcileNodesDeconfiguresDespiteUpdateFailure(t *testing.T) {
 // error and preserve real failures.
 func TestUnwrapJoinedHandlesNestedErrors(t *testing.T) {
 	upgradeLimitErr := &UpgradeLimitExceededError{NodeName: "node1", Count: 1, Max: 1}
-	setupErr := fmt.Errorf("instance 10.0.0.2 setup failed: SSH connection refused")
-	cleanupErr := fmt.Errorf("error removing undesired nodes from cluster: unable to deconfigure 10.0.0.3")
+	// Use production-shaped %w wrapping to match the actual error structure
+	// produced by ensureInstancesAreUpToDate and deconfigureInstances.
+	sshErr := fmt.Errorf("SSH connection refused")
+	setupErr := fmt.Errorf("error configuring host with address %s: %w", "10.0.0.2", sshErr)
+	deconfigErr := fmt.Errorf("unable to deconfigure 10.0.0.3")
+	cleanupErr := fmt.Errorf("error removing undesired nodes from cluster: %w", deconfigErr)
 
 	// Simulate the error structure produced by reconcileNodes:
 	// ensureInstancesAreUpToDate returns errors.Join(upgradeLimitErr, setupErr)
