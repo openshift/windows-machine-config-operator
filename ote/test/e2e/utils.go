@@ -49,6 +49,7 @@ var (
 	iaasPlatform       string
 	windowsNodeLabel   = "kubernetes.io/os=windows"
 	linuxNodeLabel     = "kubernetes.io/os=linux"
+	workerRoleLabel    = "node-role.kubernetes.io/worker"
 
 	machineLabel      = "machine.openshift.io/os-id=Windows"
 	machinesGVR       = schema.GroupVersionResource{Group: "machine.openshift.io", Version: "v1beta1", Resource: "machines"}
