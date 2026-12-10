@@ -40,24 +40,34 @@ type suppliedBYOHLifecycle struct {
 	node                     *corev1.Node
 	initialUID               types.UID
 	jobID                    string
-	checkHost                func(context.Context, string) (string, error)
-	mutated                  bool
-	retryAdoption            bool
-	cleanupDeconfigured      bool
+	// The unscheduled-workload guard only takes effect after it holds for the whole
+	// bounded wait: fresh clusters routinely schedule control plane replacements while
+	// the suite runs, and one instantaneous catch of such a wave must not strand the
+	// host. Injected so unit tests can shrink the poll.
+	noWorkloadsPollInterval time.Duration
+	noWorkloadsPollTimeout  time.Duration
+	checkHost               func(context.Context, string) (string, error)
+	mutated                 bool
+	retryAdoption           bool
+	cleanupDeconfigured     bool
 }
 
-// Only the existing dedicated three-address handoff is supported. No cross-case lease
-// manager or recovery of a previous attempt belongs in this milestone. The explicitly
-// disposable host is selected so reusable hosts remain untouched.
-func suppliedHost(pool, instances *corev1.ConfigMap) (string, string, string, error) {
+// Only the existing dedicated three-address handoff is supported. The explicitly
+// disposable host is selected so reusable hosts remain untouched. The lifecycle-owner
+// annotation carries jobID:attemptID like the pool record's test-id: a previous attempt
+// of this same job may be adopted again -- a failed or interrupted cleanup retains its
+// reservation, and punishing every later spec of the same job for it would strand the
+// pool behind one transient failure. Ownership from a different job still blocks
+// adoption.
+func suppliedHost(pool, instances *corev1.ConfigMap, jobID string) (string, string, string, error) {
 	if pool.UID == "" || instances.UID == "" || len(pool.Data) != 3 || (len(instances.Data) != 3 && len(instances.Data) != 2) {
 		return "", "", "", fmt.Errorf("expected three supplied address records and two or three existing registrations with object UIDs")
 	}
-	if owner := pool.Annotations[lifecycleOwner]; owner != "" {
-		return "", "", "", fmt.Errorf("existing BYOH lifecycle ownership prevents adoption of %s", pool.Name)
+	if owner := pool.Annotations[lifecycleOwner]; owner != "" && !strings.HasPrefix(owner, jobID+":") {
+		return "", "", "", fmt.Errorf("existing BYOH lifecycle ownership from another job prevents adoption of %s", pool.Name)
 	}
-	if owner := instances.Annotations[lifecycleOwner]; owner != "" {
-		return "", "", "", fmt.Errorf("existing BYOH lifecycle ownership prevents adoption of %s", instances.Name)
+	if owner := instances.Annotations[lifecycleOwner]; owner != "" && !strings.HasPrefix(owner, jobID+":") {
+		return "", "", "", fmt.Errorf("existing BYOH lifecycle ownership from another job prevents adoption of %s", instances.Name)
 	}
 	addresses := slices.Sorted(maps.Keys(pool.Data))
 	selected, username, selectedAddressType, disposable := "", "", "", 0
@@ -158,7 +168,8 @@ func newSuppliedBYOHLifecycle(ctx context.Context, core corev1client.CoreV1Inter
 	if json.Unmarshal([]byte(os.Getenv("JOB_SPEC")), &job) != nil || !regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`).MatchString(job.ID) || job.ID == "00000000-0000-0000-0000-000000000000" {
 		return nil, fmt.Errorf("dedicated lifecycle requires a valid JOB_SPEC.prowjobid")
 	}
-	f := &suppliedBYOHLifecycle{core: core, jobID: job.ID, owner: job.ID + ":" + string(uuid.NewUUID())}
+	f := &suppliedBYOHLifecycle{core: core, jobID: job.ID, owner: job.ID + ":" + string(uuid.NewUUID()),
+		noWorkloadsPollInterval: 10 * time.Second, noWorkloadsPollTimeout: 5 * time.Minute}
 	f.checkHost = f.checkHostProcess
 	cm := core.ConfigMaps(wmcoNamespace)
 	var err error
@@ -168,7 +179,9 @@ func newSuppliedBYOHLifecycle(ctx context.Context, core corev1client.CoreV1Inter
 	if f.instances, err = cm.Get(ctx, suppliedInstances, metav1.GetOptions{}); err != nil {
 		return nil, err
 	}
-	if f.address, f.username, f.addressType, err = suppliedHost(f.pool, f.instances); err != nil {
+	// A retained reservation from an earlier attempt of this job is adopted: the owner
+	// annotation and the pool record then carry this attempt's identity.
+	if f.address, f.username, f.addressType, err = suppliedHost(f.pool, f.instances, f.jobID); err != nil {
 		return nil, err
 	}
 	if err = f.validateAllocatedOwnership(); err != nil {
@@ -281,6 +294,28 @@ func (f *suppliedBYOHLifecycle) selectedNode(ctx context.Context) (*corev1.Node,
 }
 
 func (f *suppliedBYOHLifecycle) noWorkloads(ctx context.Context) error {
+	var last error
+	err := wait.PollUntilContextTimeout(ctx, f.noWorkloadsPollInterval, f.noWorkloadsPollTimeout, true, func(ctx context.Context) (bool, error) {
+		if err := f.noWorkloadsOnce(ctx); err != nil {
+			last = err
+			e2e.Logf("BYOH lifecycle: waiting for workloads to clear before touching host %s: %v", f.address, err)
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		if last != nil && errors.Is(err, context.DeadlineExceeded) {
+			return last
+		}
+		return err
+	}
+	return nil
+}
+
+// noWorkloadsOnce is the instantaneous form of the workload guard: no unscheduled
+// workload may be able to land on the selected host, and no workload may already run
+// on it.
+func (f *suppliedBYOHLifecycle) noWorkloadsOnce(ctx context.Context) error {
 	pods, err := f.core.Pods("").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err

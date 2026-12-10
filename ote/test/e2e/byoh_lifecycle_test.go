@@ -39,7 +39,7 @@ func lifecycleFixtureWithAddressType(t *testing.T, addressType string) (*supplie
 		pool.Data[address] = "status: available\nusername: Administrator\naddress-type: " + addressType + "\nplatform: none\ntest-id: \nallocated-at: \nlast-updated: 2026-11-01T00:00:00Z\ndisposable: " + disposable + "\n"
 		cm.Data[address] = "username=Administrator"
 	}
-	address, user, selectedType, err := suppliedHost(pool, cm)
+	address, user, selectedType, err := suppliedHost(pool, cm, "jobid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestSuppliedBYOHInventory(t *testing.T) {
 			case "owner":
 				cm.Annotations[lifecycleOwner] = "foreign"
 			}
-			address, _, _, err := suppliedHost(pool, cm)
+			address, _, _, err := suppliedHost(pool, cm, "jobid")
 			if (err == nil) != (mode == "valid") {
 				t.Fatalf("%s: %v", mode, err)
 			}
@@ -177,11 +177,11 @@ func TestSuppliedBYOHProvisionerAnnotations(t *testing.T) {
 	f.pool.Annotations = map[string]string{"windowsmachineconfig.openshift.io/byoh-pool": "provisioner"}
 	f.instances.Annotations = map[string]string{"windowsmachineconfig.openshift.io/byoh-registration": "provisioner"}
 	f.pool.Data[f.address] = strings.Replace(f.pool.Data[f.address], "status: allocated", "status: available", 1)
-	if _, _, _, err := suppliedHost(f.pool, f.instances); err != nil {
+	if _, _, _, err := suppliedHost(f.pool, f.instances, "jobid"); err != nil {
 		t.Fatalf("provisioner annotations must not block adoption: %v", err)
 	}
 	f.pool.Annotations[lifecycleOwner] = "foreign"
-	if _, _, _, err := suppliedHost(f.pool, f.instances); err == nil {
+	if _, _, _, err := suppliedHost(f.pool, f.instances, "jobid"); err == nil {
 		t.Fatal("active lifecycle ownership must block adoption")
 	}
 }
@@ -588,4 +588,62 @@ func TestBYOHLifecycleOptIn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSuppliedBYOHAdoptionAcceptsSameJobOwnership(t *testing.T) {
+	f, _ := lifecycleFixture(t)
+	// A previous attempt of this job retained its reservation: both ConfigMaps still
+	// carry that attempt's owner annotation.
+	f.pool.Annotations[lifecycleOwner] = "jobid:earlier-attempt"
+	f.instances.Annotations[lifecycleOwner] = "jobid:earlier-attempt"
+	address, _, _, err := suppliedHost(f.pool, f.instances, "jobid")
+	if err != nil {
+		t.Fatalf("same-job ownership must be adoptable: %v", err)
+	}
+	if address != f.address {
+		t.Fatalf("adopted %q, want the disposable host %q", address, f.address)
+	}
+	f.pool.Annotations[lifecycleOwner] = "11111111-2222-4333-8444-555555555555:other"
+	if _, _, _, err := suppliedHost(f.pool, f.instances, "jobid"); err == nil {
+		t.Fatal("ownership from another job must block adoption")
+	}
+}
+
+func unscheduledProbePod(name string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
+		Spec:       corev1.PodSpec{},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+}
+
+func TestSuppliedBYOHNoWorkloadsWaitsForTransientChurn(t *testing.T) {
+	f, client := lifecycleFixture(t)
+	f.noWorkloadsPollInterval = 5 * time.Millisecond
+	f.noWorkloadsPollTimeout = 3 * time.Second
+	require.NoError(t, client.Tracker().Add(unscheduledProbePod("churn-pod")))
+	lists := 0
+	client.PrependReactor("list", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		lists++
+		if lists >= 2 {
+			// The pending control plane replacement lands on a node after the first
+			// observation: the churn passes and the guard must let it.
+			require.NoError(t, client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), "test", "churn-pod"))
+		}
+		return false, nil, nil
+	})
+	require.NoError(t, f.noWorkloads(context.Background()))
+	if lists < 2 {
+		t.Fatalf("guard gave up after %d listings; it must wait for churn to clear", lists)
+	}
+}
+
+func TestSuppliedBYOHNoWorkloadsStillBlocksPersistentWorkload(t *testing.T) {
+	f, client := lifecycleFixture(t)
+	f.noWorkloadsPollInterval = 5 * time.Millisecond
+	f.noWorkloadsPollTimeout = 100 * time.Millisecond
+	require.NoError(t, client.Tracker().Add(unscheduledProbePod("stuck-pod")))
+	err := f.noWorkloads(context.Background())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unscheduled workload test/stuck-pod might target the selected host")
 }
