@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/openpgp"
@@ -163,6 +164,10 @@ type rotationTestFixture struct {
 	client   *fake.Clientset
 	reusable string
 	checks   []string
+	// syncAnnotationsOnSecretUpdate models WMCO's speed converging Node annotations
+	// onto the current Secret. Tests of interrupted rotations set it false so the
+	// annotations can lag the Secret, as they do before reconciliation completes.
+	syncAnnotationsOnSecretUpdate bool
 }
 
 // rotationFixture reserves the disposable host from lifecycleFixture, adds a reusable BYOH Node and simulates WMCO
@@ -200,7 +205,11 @@ func rotationFixture(t *testing.T) *rotationTestFixture {
 		upgradeable: func(context.Context) (string, string, error) { return "True", "True", nil }}
 	fixture.rotation.registrations = fixture.rotation.registeredUsernames
 
+	fixture.syncAnnotationsOnSecretUpdate = true
 	client.PrependReactor("update", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if !fixture.syncAnnotationsOnSecretUpdate {
+			return false, nil, nil
+		}
 		key := action.(ktesting.UpdateAction).GetObject().(*corev1.Secret).Data[privateKeySecretKey]
 		for _, name := range []string{selected.Name, reusable.Name} {
 			node, err := client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("nodes"), "", name)
@@ -247,6 +256,8 @@ func TestBYOHKeyRotationRotateAndRestore(t *testing.T) {
 
 	require.NoError(t, r.rotate(ctx))
 	require.True(t, r.rotated)
+	require.True(t, r.converged)
+	require.False(t, r.restoreBeforeDeconfigure())
 	require.False(t, r.restored)
 	require.Equal(t, r.replacement, fx.secretKey(t))
 	fx.requireNodesMatch(t, r.replacement)
@@ -334,4 +345,264 @@ func TestBYOHKeyRotationConfirmsUncertainWrites(t *testing.T) {
 		require.True(t, fx.rotation.rotated)
 		require.Equal(t, fx.rotation.original, fx.secretKey(t))
 	})
+}
+
+func TestBYOHKeyRotationRestoreBeforeDeconfigureGuard(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		rotated   bool
+		converged bool
+		want      bool
+	}{{
+		name: "no replacement written needs no pre-deconfiguration restore",
+	}, {
+		name:    "unconfirmed rotation must restore before deconfiguration",
+		rotated: true,
+		want:    true,
+	}, {
+		name:      "confirmed rotation deconfigures before restore",
+		rotated:   true,
+		converged: true,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rotation := &byohKeyRotation{rotated: tc.rotated, converged: tc.converged}
+			require.Equal(t, tc.want, rotation.restoreBeforeDeconfigure())
+		})
+	}
+}
+
+func TestBYOHKeyRotationNonConvergedRotationNeedsRestoreBeforeDeconfigure(t *testing.T) {
+	fx := rotationFixture(t)
+	r, ctx := fx.rotation, context.Background()
+
+	require.NoError(t, r.verifyPreconditions(ctx))
+	require.NoError(t, r.authorizeReplacement(ctx))
+	// Model a rotation that wrote the replacement Secret but never converged: WMCO keeps
+	// reporting Upgradeable=False, so waitForKey cannot confirm the username annotations
+	// onto the replacement key before the spec is canceled.
+	r.upgradeable = func(context.Context) (string, string, error) { return "False", "False", nil }
+	rotateCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	require.Error(t, r.rotate(rotateCtx))
+	require.True(t, r.rotated)
+	require.False(t, r.converged)
+	require.True(t, r.restoreBeforeDeconfigure())
+	require.Equal(t, r.replacement, fx.secretKey(t))
+
+	// Cleanup in this state must restore the original key while the registration is
+	// still present: withdrawing first would leave annotations no key can decrypt.
+	registered, err := r.lifecycle.registrationPresent(ctx)
+	require.NoError(t, err)
+	require.True(t, registered, "the selected host registration must still be present")
+	// The cleanup path runs against a responsive cluster again: WMCO reports Upgradeable
+	// once the original Secret is back in place.
+	r.upgradeable = func(context.Context) (string, string, error) { return "True", "True", nil }
+	restoreCtx, restoreCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer restoreCancel()
+	require.NoError(t, r.restore(restoreCtx))
+	require.True(t, r.restored)
+	require.False(t, r.restoreBeforeDeconfigure())
+	require.Equal(t, r.original, fx.secretKey(t))
+	fx.requireNodesMatch(t, r.original)
+}
+
+// withdrawKeyObserver records which private key the Secret holds at the moment the
+// registration ConfigMap is updated, which is the withdrawal point of deconfiguration.
+// withdrawObservation records what the cleanup must have reached at the moment the
+// registration ConfigMap is withdrawn: which private key the Secret holds, and which
+// key the selected Node's annotations carry.
+type withdrawObservation struct {
+	secretKey       string
+	nodeAnnotations string
+}
+
+func withdrawObserver(t *testing.T, fx *rotationTestFixture) *withdrawObservation {
+	t.Helper()
+	observed := &withdrawObservation{}
+	fx.client.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+		cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if cm.Name != suppliedInstances || cm.Namespace != wmcoNamespace {
+			return false, nil, nil
+		}
+		// Reactors run under the fake clientset's action lock, so the Secret and the
+		// Node are read through the tracker directly: a typed client call from inside
+		// the reactor would re-enter the reactor chain and deadlock.
+		secretObj, err := fx.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("secrets"), wmcoNamespace, privateKeySecret)
+		if err != nil {
+			return false, nil, err
+		}
+		key := secretObj.(*corev1.Secret).Data[privateKeySecretKey]
+		switch {
+		case secretEqual(key, fx.rotation.original):
+			observed.secretKey = "original"
+		case secretEqual(key, fx.rotation.replacement):
+			observed.secretKey = "replacement"
+		default:
+			observed.secretKey = "unexpected"
+		}
+		nodeName := fx.rotation.lifecycle.node.Name
+		node, err := fx.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("nodes"), "", nodeName)
+		if err != nil {
+			observed.nodeAnnotations = "node-gone"
+			return false, nil, nil
+		}
+		observed.nodeAnnotations = annotationKeyState(t, fx, node.(*corev1.Node).Annotations[pubKeyHashAnno])
+		require.NoError(t, fx.client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("nodes"), "", nodeName))
+		return false, nil, nil
+	})
+	return observed
+}
+
+func annotationKeyState(t *testing.T, fx *rotationTestFixture, hash string) string {
+	t.Helper()
+	originalHash, err := publicKeyHashFromPrivateKeyBytes(fx.rotation.original)
+	require.NoError(t, err)
+	replacementHash, err := publicKeyHashFromPrivateKeyBytes(fx.rotation.replacement)
+	require.NoError(t, err)
+	switch hash {
+	case originalHash:
+		return "original"
+	case replacementHash:
+		return "replacement"
+	default:
+		return "unexpected"
+	}
+}
+
+func selectedNodeAnnotationKeyState(t *testing.T, fx *rotationTestFixture) string {
+	t.Helper()
+	node, err := fx.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("nodes"), "", fx.rotation.lifecycle.node.Name)
+	require.NoError(t, err)
+	return annotationKeyState(t, fx, node.(*corev1.Node).Annotations[pubKeyHashAnno])
+}
+
+func byohRotationCleanupFixture(t *testing.T) (*rotationTestFixture, *withdrawObservation) {
+	t.Helper()
+	fx := rotationFixture(t)
+	observed := withdrawObserver(t, fx)
+	// The selected Node stays alive until the registration is withdrawn; the observer
+	// removes it at that moment, as WMCO does, so its annotation state is observable
+	// at the withdrawal point instead of being pre-deleted away.
+	return fx, observed
+}
+
+func TestBYOHKeyRotationCleanupRestoresBeforeWithdrawalWhenUnconverged(t *testing.T) {
+	fx, obs := byohRotationCleanupFixture(t)
+	r, ctx := fx.rotation, context.Background()
+
+	// Model the interrupted rotation from issue #4894 verbatim: the replacement
+	// Secret write committed, but WMCO never re-encrypted the Node annotations onto
+	// it, so they still carry the original key while the Secret holds the replacement.
+	fx.syncAnnotationsOnSecretUpdate = false
+	require.NoError(t, r.authorizeReplacement(ctx))
+	r.rotated = true
+	require.NoError(t, r.setSecret(ctx, r.replacement))
+	require.True(t, r.restoreBeforeDeconfigure())
+	require.Equal(t, "replacement", keyState(t, fx))
+	require.Equal(t, "original", selectedNodeAnnotationKeyState(t, fx),
+		"the interrupted rotation must leave original-encrypted Node annotations")
+
+	require.NoError(t, byohKeyRotationCleanup(ctx, fx.rotation.lifecycle, r))
+	require.Equal(t, "original", obs.secretKey,
+		"the original key must be back before the registration is withdrawn")
+	require.Equal(t, "original", obs.nodeAnnotations,
+		"the Node annotations must be confirmed on the original key before withdrawal")
+	require.Equal(t, "original", keyState(t, fx))
+	require.True(t, fx.rotation.lifecycle.cleanupDeconfigured)
+	require.True(t, r.restored)
+}
+
+func TestBYOHKeyRotationCleanupDeconfiguresBeforeRestoreWhenConverged(t *testing.T) {
+	fx, obs := byohRotationCleanupFixture(t)
+	r, ctx := fx.rotation, context.Background()
+
+	require.NoError(t, r.verifyPreconditions(ctx))
+	require.NoError(t, r.authorizeReplacement(ctx))
+	require.NoError(t, r.rotate(ctx))
+	require.True(t, r.converged)
+	require.False(t, r.restoreBeforeDeconfigure())
+
+	require.NoError(t, byohKeyRotationCleanup(ctx, fx.rotation.lifecycle, r))
+	require.Equal(t, "replacement", obs.secretKey,
+		"a converged rotation must deconfigure with the replacement key still installed")
+	require.Equal(t, "replacement", obs.nodeAnnotations,
+		"a converged rotation deconfigures with the annotations still on the replacement key")
+	require.Equal(t, "original", keyState(t, fx))
+	require.True(t, fx.rotation.lifecycle.cleanupDeconfigured)
+	require.True(t, r.restored)
+}
+
+func keyState(t *testing.T, fx *rotationTestFixture) string {
+	t.Helper()
+	secret, err := fx.client.CoreV1().Secrets(wmcoNamespace).Get(context.Background(), privateKeySecret, metav1.GetOptions{})
+	require.NoError(t, err)
+	key := secret.Data[privateKeySecretKey]
+	switch {
+	case secretEqual(key, fx.rotation.original):
+		return "original"
+	case secretEqual(key, fx.rotation.replacement):
+		return "replacement"
+	default:
+		return "unexpected"
+	}
+}
+
+// reannotateNodesForKey rewrites the pub-key-hash and username annotations of every
+// fixture Node for the given key, modeling a WMCO reconcile completing mid-test.
+func reannotateNodesForKey(t *testing.T, fx *rotationTestFixture, key []byte) {
+	t.Helper()
+	for _, name := range []string{fx.rotation.lifecycle.node.Name, fx.reusable} {
+		node, err := fx.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("nodes"), "", name)
+		if err != nil {
+			continue
+		}
+		updated := node.(*corev1.Node).DeepCopy()
+		annotateForKey(t, updated, key, "Administrator")
+		require.NoError(t, fx.client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), updated, ""))
+	}
+}
+
+// TestBYOHKeyRotationRestoreRevalidatesFreshAnnotationsAfterSignal covers the race the
+// issue #4894 review found: a straggler replacement reconcile finishing while a restore
+// is being confirmed rewrites the Node annotations onto the replacement key while the
+// completion signal still reads Upgradeable=True. The confirmation reads the annotation
+// state after the completion signal, twice, so the straggler state is rejected and the
+// restore only succeeds once a fresh full pass proves the original key everywhere.
+func TestBYOHKeyRotationRestoreRevalidatesFreshAnnotationsAfterSignal(t *testing.T) {
+	fx := rotationFixture(t)
+	r, ctx := fx.rotation, context.Background()
+
+	require.NoError(t, r.verifyPreconditions(ctx))
+	require.NoError(t, r.authorizeReplacement(ctx))
+	require.NoError(t, r.rotate(ctx))
+
+	calls := 0
+	r.upgradeable = func(context.Context) (string, string, error) {
+		calls++
+		if calls == 1 {
+			// The straggler: a replacement-key reconcile completes during the restore
+			// and rewrites the annotations, while Upgradeable still reports True.
+			reannotateNodesForKey(t, fx, r.replacement)
+		}
+		if calls == 2 {
+			// The reconcile triggered by the restored original Secret catches up and
+			// re-encrypts the annotations back onto the original key.
+			reannotateNodesForKey(t, fx, r.original)
+		}
+		return "True", "True", nil
+	}
+
+	require.NoError(t, r.restore(ctx))
+	require.True(t, r.restored)
+	require.GreaterOrEqual(t, calls, 2, "the straggler annotation state must be rejected and revalidated, not confirmed on the first signal")
+
+	// The live annotations end on the original key, not merely the Secret.
+	nodes, err := fx.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	usernames, err := r.registrations(ctx)
+	require.NoError(t, err)
+	remaining, checkErr := byohNodesKeyMismatches(nodes.Items, r.original, usernames)
+	require.NoError(t, checkErr)
+	require.Empty(t, remaining, "fresh Node annotations must reflect the original key: %v", remaining)
 }
