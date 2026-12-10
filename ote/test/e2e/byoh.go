@@ -90,31 +90,8 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 		g.DeferCleanup(func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
-			// WMCO can only reach the host with the replacement key, so finish any pending
-			// deconfiguration before restoring the original key and its annotations.
-			if !lifecycle.cleanupDeconfigured {
-				if err := lifecycle.deconfigure(cleanupCtx); err != nil {
-					registered, regErr := lifecycle.registrationPresent(cleanupCtx)
-					if regErr != nil {
-						e2e.Logf("BYOH key rotation: could not read the registration after deconfiguration failure: %v", regErr)
-					}
-					if regErr == nil && registered {
-						// The host was never withdrawn, so WMCO can still re-encrypt the
-						// username annotations. Restore the original key before it is disposed.
-						e2e.Logf("BYOH key rotation: deconfiguration failed before withdrawal; restoring the original key for host %s: %v", lifecycle.address, err)
-						restoreErr := rotation.restore(cleanupCtx)
-						e2e.Logf("BYOH key rotation: pre-withdrawal key restore finished: %v", restoreErr)
-						o.Expect(restoreErr).To(o.Succeed(), "original private key must be restored while the registration is intact")
-						return
-					}
-					e2e.Logf("BYOH key rotation: deferred deconfiguration failed; skipping key restore and retaining host %s: %v", lifecycle.address, err)
-					return
-				}
-				lifecycle.cleanupDeconfigured = true
-			}
-			err := rotation.restore(cleanupCtx)
-			e2e.Logf("BYOH key rotation: deferred key restore finished: %v", err)
-			o.Expect(err).To(o.Succeed(), "original private key and BYOH annotations must be restored")
+			o.Expect(byohKeyRotationCleanup(cleanupCtx, lifecycle, rotation)).To(o.Succeed(),
+				"BYOH key rotation cleanup must restore the original key and deconfigure the host")
 		})
 
 		g.By("Verify no Machine-backed Windows Node exists and BYOH Nodes reflect the original key")
