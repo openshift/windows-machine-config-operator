@@ -222,7 +222,12 @@ func TestSuppliedBYOHRegistrationGuards(t *testing.T) {
 				_, err = f.core.Nodes().Update(ctx, node, metav1.UpdateOptions{})
 				require.NoError(t, err)
 			case "pending-workload":
-				_, err = f.core.Pods("other").Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pending"}}, metav1.CreateOptions{})
+				_, err = f.core.Pods("other").Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "pending"},
+					// Threat pods carry the os=Windows toleration; without it the
+					// guard now (correctly) ignores them as unrelated churn.
+					Spec: corev1.PodSpec{Tolerations: []corev1.Toleration{{Key: "os", Value: "Windows", Operator: corev1.TolerationOpEqual, Effect: corev1.TaintEffectNoSchedule}}},
+				}, metav1.CreateOptions{})
 				require.NoError(t, err)
 			}
 			_, err = f.core.ConfigMaps(wmcoNamespace).Update(ctx, cm, metav1.UpdateOptions{})
@@ -612,8 +617,11 @@ func TestSuppliedBYOHAdoptionAcceptsSameJobOwnership(t *testing.T) {
 func unscheduledProbePod(name string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
-		Spec:       corev1.PodSpec{},
-		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+		// The pod carries the os=Windows toleration, so it could actually land on
+		// the selected host: without the toleration the guard rightly ignores it
+		// as unrelated churn.
+		Spec:   corev1.PodSpec{Tolerations: []corev1.Toleration{{Key: "os", Value: "Windows", Operator: corev1.TolerationOpEqual, Effect: corev1.TaintEffectNoSchedule}}},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
 	}
 }
 
@@ -646,4 +654,149 @@ func TestSuppliedBYOHNoWorkloadsStillBlocksPersistentWorkload(t *testing.T) {
 	err := f.noWorkloads(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "unscheduled workload test/stuck-pod might target the selected host")
+}
+
+func TestSuppliedBYOHNoWorkloadsIgnoresPodsThatCannotTolerateTheWindowsTaint(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tols    []corev1.Toleration
+		wantErr bool
+	}{{
+		name: "control plane replacement without the os toleration is unrelated churn",
+	}, {
+		name:    "empty-key Exists tolerates everything, so it is a threat",
+		tols:    []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
+		wantErr: true,
+	}, {
+		name:    "os=Windows:NoSchedule toleration is a threat",
+		tols:    []corev1.Toleration{{Key: "os", Value: "Windows", Operator: corev1.TolerationOpEqual, Effect: corev1.TaintEffectNoSchedule}},
+		wantErr: true,
+	}, {
+		name:    "os=Windows without effect covers NoSchedule, a threat",
+		tols:    []corev1.Toleration{{Key: "os", Value: "Windows", Operator: corev1.TolerationOpEqual}},
+		wantErr: true,
+	}, {
+		name:    "os=Windows:NoSchedule with the operator omitted defaults to Equal, a threat",
+		tols:    []corev1.Toleration{{Key: "os", Value: "Windows", Effect: corev1.TaintEffectNoSchedule}},
+		wantErr: true,
+	}, {
+		name: "master taints do not cover the Windows node taint",
+		tols: []corev1.Toleration{{Key: "node-role.kubernetes.io/master", Operator: corev1.TolerationOpExists}},
+	}, {
+		name:    "os:Exists toleration admits any os taint value, a threat",
+		tols:    []corev1.Toleration{{Key: "os", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}},
+		wantErr: true,
+	}, {
+		name:    "os:Exists without effect covers NoSchedule, a threat",
+		tols:    []corev1.Toleration{{Key: "os", Operator: corev1.TolerationOpExists}},
+		wantErr: true,
+	}, {
+		name: "empty-key Exists scoped to NoExecute never covers NoSchedule",
+		tols: []corev1.Toleration{{Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute}},
+	}, {
+		name: "os=Windows scoped to NoExecute never covers NoSchedule",
+		tols: []corev1.Toleration{{Key: "os", Value: "Windows", Operator: corev1.TolerationOpEqual, Effect: corev1.TaintEffectNoExecute}},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, client := lifecycleFixture(t)
+			f.noWorkloadsPollInterval = time.Millisecond
+			f.noWorkloadsPollTimeout = 50 * time.Millisecond
+			require.NoError(t, client.Tracker().Add(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "churn", Namespace: "openshift-apiserver"},
+				Spec:       corev1.PodSpec{Tolerations: tc.tols},
+				Status:     corev1.PodStatus{Phase: corev1.PodPending},
+			}))
+			err := f.noWorkloads(context.Background())
+			if tc.wantErr {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "might target the selected host")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestSuppliedBYOHAdoptionTransfersInstancesOwnership(t *testing.T) {
+	jobID := "11111111-2222-4333-8444-555555555555"
+	t.Setenv("JOB_SPEC", `{"prowjobid":"`+jobID+`"}`)
+	_, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// Model a retained reservation from a previous attempt of this job while the
+	// host is still registered: both ConfigMaps carry that attempt's owner.
+	pool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, err)
+	instances, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	address := "192.0.2.3"
+	previous := jobID + ":earlier-attempt"
+	pool.Annotations[lifecycleOwner] = previous
+	instances.Annotations[lifecycleOwner] = previous
+	pool.Data[address] = strings.Replace(pool.Data[address], "status: available", "status: allocated", 1)
+	pool.Data[address] = strings.Replace(pool.Data[address], "test-id: ", "test-id: "+previous, 1)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, pool, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	f, err := newSuppliedBYOHLifecycle(ctx, client.CoreV1())
+	require.NoError(t, err, "adoption of a same-job reservation must succeed")
+	require.Equal(t, f.owner, f.instances.Annotations[lifecycleOwner],
+		"the constructor must transfer the registration ownership to this attempt")
+	require.Equal(t, f.owner, f.pool.Annotations[lifecycleOwner],
+		"the pool claim must carry this attempt's owner")
+	// The unit test proves the ownership handoff, not the HostProcess transport, so
+	// the wire is stubbed exactly the way lifecycleFixture stubs it.
+	f.checkHost = func(context.Context, string) (string, error) { return "BYOH_OK", nil }
+	// WMCO removes the Node once the withdrawn registration is observed; the fake
+	// client needs that removal for deconfigure's bounded wait to see it.
+	require.NoError(t, client.CoreV1().Nodes().Delete(ctx, f.node.Name, metav1.DeleteOptions{}))
+
+	// The handoff is only complete when the adopted lifecycle can actually withdraw
+	// the registration the previous attempt left behind.
+	require.NoError(t, f.deconfigure(ctx))
+	after, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, after.Data[address], "deconfigure must withdraw the adopted registration")
+	require.Equal(t, f.owner, after.Annotations[lifecycleOwner],
+		"the transferred owner must survive the withdrawal")
+}
+
+func TestSuppliedBYOHCleanupRetainsReservationWhenVerificationFailed(t *testing.T) {
+	f, _ := lifecycleFixture(t)
+	ctx := context.Background()
+	f.mutated = true
+	f.cleanupDeconfigured = true
+	// Mirror the deconfigured state: the registration is withdrawn and ownership is
+	// in place; only the post-deconfiguration cleanup verification failed.
+	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(instances.Data, f.address)
+	instances.Annotations[lifecycleOwner] = f.owner
+	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.instances = updated
+
+	f.retainReservation = true
+	require.NoError(t, f.cleanup(ctx))
+
+	// The reservation survives a verification failure: both ownership annotations
+	// stay so Terraform teardown owns the unproven-clean host.
+	currentInstances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, f.owner, currentInstances.Annotations[lifecycleOwner],
+		"ownership must be retained when cleanup verification failed")
+	currentPool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, f.owner, currentPool.Annotations[lifecycleOwner],
+		"the pool claim must be retained when cleanup verification failed")
+
+	// Clearing retention releases normally, so a verified host is never stranded.
+	f.retainReservation = false
+	require.NoError(t, f.cleanup(ctx))
+	released, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, released.Annotations[lifecycleOwner],
+		"clearing retention must release ownership normally")
 }

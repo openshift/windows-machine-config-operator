@@ -50,6 +50,11 @@ type suppliedBYOHLifecycle struct {
 	mutated                 bool
 	retryAdoption           bool
 	cleanupDeconfigured     bool
+	// retainReservation keeps the pool allocation and both ownership annotations in
+	// place when a deconfigured host failed its post-deconfiguration verification:
+	// an unproven-clean host must never be handed to another attempt, so Terraform
+	// owns its teardown instead of the pool.
+	retainReservation bool
 }
 
 // Only the existing dedicated three-address handoff is supported. The explicitly
@@ -222,6 +227,22 @@ func newSuppliedBYOHLifecycle(ctx context.Context, core corev1client.CoreV1Inter
 	if f.pool, err = cm.Update(ctx, reserved, metav1.UpdateOptions{}); err != nil {
 		return nil, fmt.Errorf("pool claim uncertain or conflicted; no host changes attempted: %w", err)
 	}
+	// Complete the ownership handoff for an adopted reservation: suppliedHost admits
+	// only a previous attempt of this job, but the instances ConfigMap still carries
+	// that attempt's owner, and registrationConfigMap rejects any owner that is not
+	// this attempt's. Transfer the annotation with the same identity and readback
+	// guards the pool claim uses; a foreign owner never reaches this point.
+	if previous := f.instances.Annotations[lifecycleOwner]; previous != "" && previous != f.owner {
+		claimed := f.instances.DeepCopy()
+		claimed.Annotations[lifecycleOwner] = f.owner
+		updated, err := cm.Update(ctx, claimed, metav1.UpdateOptions{})
+		if err != nil || updated.UID != f.instances.UID ||
+			(updated.Annotations[lifecycleOwner] != f.owner || !maps.Equal(updated.Data, f.instances.Data)) {
+			return nil, fmt.Errorf("instances ownership transfer uncertain or conflicted; no host changes attempted: %w", err)
+		}
+		f.instances = updated
+		e2e.Logf("BYOH lifecycle: transferred registration ownership from previous attempt %s for host %s", previous, f.address)
+	}
 	if f.node != nil {
 		e2e.Logf("BYOH lifecycle: reserved host %s, Node %s UID %s until job teardown", f.address, f.node.Name, f.initialUID)
 	} else {
@@ -325,13 +346,47 @@ func (f *suppliedBYOHLifecycle) noWorkloadsOnce(ctx context.Context) error {
 			continue
 		}
 		if pod.Spec.NodeName == "" && (pod.Spec.OS == nil || pod.Spec.OS.Name != corev1.Linux) && pod.Spec.NodeSelector["kubernetes.io/os"] != "linux" {
-			return fmt.Errorf("unscheduled workload %s/%s might target the selected host", pod.Namespace, pod.Name)
+			if podToleratesWindowsTaint(pod.Spec.Tolerations) {
+				return fmt.Errorf("unscheduled workload %s/%s might target the selected host", pod.Namespace, pod.Name)
+			}
+			// A pending pod without an os=Windows toleration can never land on the
+			// selected host: the BYOH node taints os=Windows:NoSchedule. Control plane
+			// replacements on fresh clusters (openshift-apiserver, oauth) pend for
+			// 10+ minutes after install and are unrelated churn, not threats.
+			e2e.Logf("BYOH lifecycle: ignoring unrelated unscheduled workload %s/%s: it cannot tolerate the Windows node taint", pod.Namespace, pod.Name)
 		}
 		if f.node != nil && pod.Spec.NodeName == f.node.Name {
 			return fmt.Errorf("selected host has active workload %s/%s; refusing to drain it", pod.Namespace, pod.Name)
 		}
 	}
 	return nil
+}
+
+// podToleratesWindowsTaint reports whether a pod could ever be scheduled onto a
+// node with the os=Windows:NoSchedule taint. Matching the Kubernetes schedulers'
+// toleration semantics: an empty-key Exists toleration admits everything but only
+// when its effect is empty or NoSchedule; a keyed os Exists toleration admits any
+// os taint value; an equal-form toleration matches the Windows value. A toleration
+// scoped to a different effect (NoExecute, PreferNoSchedule) never covers
+// NoSchedule.
+func podToleratesWindowsTaint(tolerations []corev1.Toleration) bool {
+	effectCoversNoSchedule := func(effect corev1.TaintEffect) bool {
+		return effect == corev1.TaintEffectNoSchedule || effect == ""
+	}
+	for _, t := range tolerations {
+		if t.Operator == corev1.TolerationOpExists && t.Key == "" && effectCoversNoSchedule(t.Effect) {
+			return true
+		}
+		if t.Key == "os" && t.Operator == corev1.TolerationOpExists && effectCoversNoSchedule(t.Effect) {
+			return true
+		}
+		// An omitted operator is the API's default for Equal: a toleration written
+		// without an operator matches like the explicit form.
+		if t.Key == "os" && t.Value == "Windows" && (t.Operator == corev1.TolerationOpEqual || t.Operator == "") && effectCoversNoSchedule(t.Effect) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *suppliedBYOHLifecycle) authority(ctx context.Context) error {
@@ -400,7 +455,12 @@ func (f *suppliedBYOHLifecycle) reset(ctx context.Context) error {
 	}
 	expectedName, expectedUID := f.node.Name, f.node.UID
 	var last string
-	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 10*time.Minute, true, func(ctx context.Context) (bool, error) {
+	// The withdrawal wait matches the registration wait's budget: fresh clusters roll
+	// their control plane while the suite runs, and WMCO's Node deletion can lag
+	// behind the host deconfiguration by more than ten minutes while the operator
+	// itself rides out the same wave. The system still converges - a later spec on
+	// the same pool observed the removal - so the wait must be able to see it.
+	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 20*time.Minute, true, func(ctx context.Context) (bool, error) {
 		if err := f.authority(ctx); err != nil {
 			return false, err
 		}
@@ -567,6 +627,12 @@ func (f *suppliedBYOHLifecycle) cleanup(ctx context.Context) error {
 			return fmt.Errorf("cleanup unproved; selected host remains allocated: %w", err)
 		}
 		f.cleanupDeconfigured = true
+	}
+	if f.retainReservation {
+		// The deconfigured host failed its cleanup verification: keep the reservation
+		// so no later attempt adopts an unproven-clean host. Terraform owns it now.
+		e2e.Logf("BYOH lifecycle: retaining reservation of host %s for teardown; cleanup verification failed", f.address)
+		return nil
 	}
 	if err := f.releaseOwnership(ctx); err != nil {
 		return fmt.Errorf("cleanup ownership release failed; selected host remains allocated: %w", err)

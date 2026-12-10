@@ -3,6 +3,7 @@ package winc
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -17,12 +18,29 @@ import (
 )
 
 const (
-	sshRelayImage = "registry.k8s.io/e2e-test-images/busybox:1.29-2"
-	// The relay copies the mounted private key to this path on the relay node before
-	// chrooting; /tmp on a disposable CI node is acceptable for the key's short stay.
-	sshRelayKeyPath     = "/tmp/byoh-ssh-relay.key"
+	sshRelayImage       = "registry.k8s.io/e2e-test-images/busybox:1.29-2"
 	sshRelayWaitTimeout = 3 * time.Minute
 )
+
+// relayUsernamePattern allows the plain Windows local account forms the pool uses;
+// relayAddressPattern allows IPv4, IPv6 (including a zone suffix) and DNS names.
+// Both require an alphanumeric first character, so ssh can never mistake either
+// value for an option (-oProxyCommand=...) or re-split the user@host target on an
+// embedded '@'. Anything outside these allow-lists is rejected before a relay pod
+// is created.
+var (
+	relayUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+	relayAddressPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:%-]{0,253}$`)
+)
+
+// relayKeyPath is the host-filesystem path of one relay's private key, derived from
+// the relay pod's name. checkHostDirect does not wait for a deleted relay to finish
+// terminating, so a late preStop hook on the same node must never be able to remove
+// a newer relay's key: every relay creates and removes only its own files. /tmp on
+// a disposable CI node is acceptable for the key's short stay.
+func relayKeyPath(podName string) string {
+	return "/tmp/" + podName + ".key"
+}
 
 // checkHostDirect runs a PowerShell script against the supplied host through an ssh relay
 // pod bound to a Linux worker node. Unlike checkHostProcess it does not need a Node object,
@@ -36,6 +54,12 @@ const (
 func (f *suppliedBYOHLifecycle) checkHostDirect(ctx context.Context, script string) (string, error) {
 	if f.address == "" || f.username == "" {
 		return "", fmt.Errorf("direct host transport requires an address and username")
+	}
+	// ssh would parse a leading dash as an option and would move the user@host
+	// split on an embedded separator, so both values must pass their allow-list
+	// before the relay pod is created; anything unexpected is rejected outright.
+	if !relayUsernamePattern.MatchString(f.username) || !relayAddressPattern.MatchString(f.address) {
+		return "", fmt.Errorf("direct host transport rejects unsafe username %q or address %q", f.username, f.address)
 	}
 	relayNode, err := sshRelayNode(ctx, f.core.Nodes())
 	if err != nil {
@@ -77,8 +101,16 @@ func sshRelayNode(ctx context.Context, nodes corev1client.NodeInterface) (string
 	if err != nil {
 		return "", fmt.Errorf("list linux nodes for the ssh relay: %w", err)
 	}
+	// The label selector is the primary filter on a real cluster, but it is enforced
+	// again on the returned items: a Windows node must never run the relay, and the
+	// unit tests can only prove that exclusion through this check because the fake
+	// client ignores selectors.
+	linuxOSLabel, linuxOSValue, _ := strings.Cut(linuxNodeLabel, "=")
 	candidates := make([]string, 0, len(list.Items))
 	for _, node := range list.Items {
+		if node.Labels[linuxOSLabel] != linuxOSValue {
+			continue
+		}
 		// Kubernetes role labels conventionally carry an empty value, so presence is
 		// what identifies a worker, not a non-empty one.
 		if _, ok := node.Labels[workerRoleLabel]; !ok {
@@ -114,6 +146,8 @@ func newSSHRelayPod(podName, nodeName, username, address, encodedScript string) 
 	privileged := true
 	runAsRoot := int64(0)
 	noToken := false
+	secretKeyMode := int32(0o600)
+	key := strings.TrimPrefix(relayKeyPath(podName), "/")
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
@@ -127,7 +161,22 @@ func newSSHRelayPod(podName, nodeName, username, address, encodedScript string) 
 			Containers: []corev1.Container{{
 				Name:    podName,
 				Image:   sshRelayImage,
-				Command: []string{"/bin/sh", "-c", sshRelayCommand(username, address, encodedScript)},
+				Command: []string{"/bin/sh", "-c", sshRelayCommand(username, address, encodedScript, relayKeyPath(podName))},
+				// The in-command key removal never runs when the pod is deleted mid-run
+				// (/bin/sh is PID 1 and has no signal handling). The preStop hook is
+				// the guarantee that the copied key leaves the relay node: it stamps a
+				// sentinel first, so the in-band command stops before it can re-copy
+				// the key after cleanup, then removes the key and the capture files.
+				Lifecycle: &corev1.Lifecycle{
+					PreStop: &corev1.LifecycleHandler{
+						Exec: &corev1.ExecAction{
+							Command: []string{"/bin/sh", "-c", strings.Join([]string{
+								"touch /tmp/relay-stopping",
+								fmt.Sprintf("rm -f /host/%s /host/%s.out /host/%s.err", key, key, key),
+							}, "; ")},
+						},
+					},
+				},
 				SecurityContext: &corev1.SecurityContext{
 					Privileged: &privileged,
 					RunAsUser:  &runAsRoot,
@@ -141,7 +190,9 @@ func newSSHRelayPod(podName, nodeName, username, address, encodedScript string) 
 				{
 					Name: "ssh-key",
 					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{SecretName: privateKeySecret},
+						// The mounted key is readable by the container only: the volume
+						// default of 0644 would expose the key to every local reader.
+						Secret: &corev1.SecretVolumeSource{SecretName: privateKeySecret, DefaultMode: &secretKeyMode},
 					},
 				},
 				{
@@ -161,16 +212,33 @@ func newSSHRelayPod(podName, nodeName, username, address, encodedScript string) 
 // code without `set -e`, so a failing ssh cannot skip the key cleanup. ssh stderr is
 // quarantined: on success only the host's stdout is emitted, so small answers stay
 // comparable; on failure the stderr file is printed for diagnostics.
-func sshRelayCommand(username, address, encodedScript string) string {
-	key := strings.TrimPrefix(sshRelayKeyPath, "/")
+// shellQuote wraps a value in single quotes so it passes through the relay's
+// sh -c unchanged; embedded single quotes use the '"'"' form.
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
+}
+
+func sshRelayCommand(username, address, encodedScript, keyPath string) string {
+	key := strings.TrimPrefix(keyPath, "/")
 	stdout := key + ".out"
 	stderr := key + ".err"
 	return strings.Join([]string{
-		"rm -f /host/" + key + " /host/" + stdout + " /host/" + stderr,
-		fmt.Sprintf("cp /key/%s /host/%s", privateKeySecretKey, key),
+		// The preStop hook stamps /tmp/relay-stopping before its cleanup: stop before
+		// touching the key so the hook cannot race a re-copy.
+		"if [ -f /tmp/relay-stopping ]; then exit 0; fi",
+		fmt.Sprintf("rm -f /host/%s /host/%s /host/%s", key, stdout, stderr),
+		// The copy is private from the moment it is created: the umask removes group
+		// and world bits before cp applies the source mode, and a failed copy stops
+		// the relay instead of continuing without a usable key.
+		"umask 077",
+		fmt.Sprintf("cp /key/%s /host/%s || { rm -f /host/%s /host/%s /host/%s; exit 9; }",
+			privateKeySecretKey, key, key, stdout, stderr),
+		// The hook can fire while the copy runs: drop whatever landed and stop, so
+		// the key cannot exist on the host after the hook cleanup ran.
+		fmt.Sprintf("if [ -f /tmp/relay-stopping ]; then rm -f /host/%s /host/%s /host/%s; exit 0; fi", key, stdout, stderr),
 		fmt.Sprintf("chmod 600 /host/%s", key),
 		fmt.Sprintf("chroot /host /usr/bin/ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=30 -o BatchMode=yes -i %s %s@%s powershell -NoProfile -EncodedCommand %s > /host/%s 2> /host/%s",
-			sshRelayKeyPath, username, address, encodedScript, stdout, stderr),
+			keyPath, shellQuote(username), shellQuote(address), encodedScript, stdout, stderr),
 		"rc=$?",
 		fmt.Sprintf("if [ \"$rc\" -ne 0 ]; then cat /host/%s >&2; fi", stderr),
 		fmt.Sprintf("cat /host/%s", stdout),
@@ -182,12 +250,16 @@ func sshRelayCommand(username, address, encodedScript string) string {
 // waitSSHRelayCompletion polls the relay pod until it leaves the Running/Pending phases.
 func waitSSHRelayCompletion(ctx context.Context, pods corev1client.PodInterface, name, uid string) (corev1.PodPhase, error) {
 	var phase corev1.PodPhase
+	var lastErr error
 	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, sshRelayWaitTimeout, true, func(ctx context.Context) (bool, error) {
 		current, err := pods.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return false, fmt.Errorf("ssh relay pod %s disappeared: %w", name, err)
 			}
+			// Transient errors keep being retried, but the last one is preserved so
+			// a persistent failure stays diagnosable in the completion error.
+			lastErr = err
 			return false, nil
 		}
 		if string(current.UID) != uid {
@@ -197,6 +269,10 @@ func waitSSHRelayCompletion(ctx context.Context, pods corev1client.PodInterface,
 		return phase == corev1.PodSucceeded || phase == corev1.PodFailed, nil
 	})
 	if err != nil {
+		if lastErr != nil {
+			return phase, fmt.Errorf("ssh relay pod %s did not complete within %s: %w; last pod read error: %w",
+				name, sshRelayWaitTimeout, err, lastErr)
+		}
 		return phase, fmt.Errorf("ssh relay pod %s did not complete within %s: %w", name, sshRelayWaitTimeout, err)
 	}
 	return phase, nil

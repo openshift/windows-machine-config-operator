@@ -129,8 +129,12 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.DeferCleanup(func() {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 				defer cancel()
-				if err := dyn.Resource(byohIDMSGVR).Delete(cleanupCtx, byohContainerdIDMSName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				err := dyn.Resource(byohIDMSGVR).Delete(cleanupCtx, byohContainerdIDMSName, metav1.DeleteOptions{})
+				// NotFound is the already-clean result; any other failure leaves a
+				// cluster-scoped object behind, so fail the suite instead of passing.
+				if err != nil && !apierrors.IsNotFound(err) {
 					e2e.Logf("BYOH containerd: failed to delete ImageDigestMirrorSet %s: %v", byohContainerdIDMSName, err)
+					o.Expect(err).NotTo(o.HaveOccurred(), "failed to clean up the synthetic ImageDigestMirrorSet")
 				}
 			})
 			g.DeferCleanup(func() {
@@ -170,7 +174,13 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.By("Deconfigure the host and verify the containerd directory is removed")
 			o.Expect(lifecycle.deconfigure(ctx)).To(o.Succeed(), "failed to deconfigure the host")
 			lifecycle.cleanupDeconfigured = true
-			o.Expect(waitBYOHContainerdPath(ctx, lifecycle, false)).To(o.Succeed(), "containerd directory must be absent after deconfiguration")
+			err = waitBYOHContainerdPath(ctx, lifecycle, false)
+			if err != nil {
+				// Reservation release is gated on proven cleanup: an unproven-clean
+				// host must stay allocated for Terraform teardown instead.
+				lifecycle.retainReservation = true
+			}
+			o.Expect(err).NotTo(o.HaveOccurred(), "containerd directory must be absent after deconfiguration")
 
 			g.By("Release the reservation")
 			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
