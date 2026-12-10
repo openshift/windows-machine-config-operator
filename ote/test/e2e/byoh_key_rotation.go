@@ -54,6 +54,11 @@ type byohKeyRotation struct {
 	replacement []byte
 	// rotated is set before the replacement write is attempted, so an uncertain write is still restored.
 	rotated bool
+	// converged is set only after every BYOH Node reflects the replacement key, which includes
+	// WMCO re-encrypting the username annotations with it. Until then the annotations still
+	// hold the original key and cannot be decrypted with the replacement Secret, so cleanup
+	// must restore the original key before withdrawing the registration.
+	converged bool
 	// restored is set only after the original key is confirmed on every BYOH Node.
 	restored      bool
 	upgradeable   func(context.Context) (string, string, error)
@@ -357,22 +362,12 @@ func (r *byohKeyRotation) setSecret(ctx context.Context, key []byte) error {
 func (r *byohKeyRotation) waitForKey(ctx context.Context, key []byte, label string) error {
 	var last []string
 	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, keyRotationTimeout, true, func(ctx context.Context) (bool, error) {
-		nodes, err := r.core.Nodes().List(ctx, metav1.ListOptions{})
-		if err != nil {
-			last = []string{"list Nodes: " + safeKubernetesAPIError(err)}
-			return false, nil
-		}
-		if names := machineBackedWindowsNodes(nodes.Items); len(names) != 0 {
-			return false, fmt.Errorf("Machine-backed Windows Nodes appeared during key rotation: %v", names)
-		}
-		usernames, err := r.registrations(ctx)
-		if err != nil {
-			last = []string{"read registrations: " + safeKubernetesAPIError(err)}
-			return false, nil
-		}
-		if last, err = byohNodesKeyMismatches(nodes.Items, key, usernames); err != nil || len(last) != 0 {
-			return false, err
-		}
+		// Reconciliation completion is the signal; the annotation state is validated with
+		// fresh reads taken after it, twice in a row. A straggler reconcile whose write
+		// lands between the completion signal and the annotation reads would otherwise
+		// pair a stale annotation list with Upgradeable=True and falsely confirm the key
+		// (issue #4894 review): cleanup could withdraw while the username annotations
+		// hold the other key, leaving them undecryptable after the Secret was restored.
 		spec, status, err := r.upgradeable(ctx)
 		if err != nil {
 			last = []string{err.Error()}
@@ -381,6 +376,24 @@ func (r *byohKeyRotation) waitForKey(ctx context.Context, key []byte, label stri
 		if spec != string(metav1.ConditionTrue) || status != string(metav1.ConditionTrue) {
 			last = []string{fmt.Sprintf("Upgradeable spec=%q status=%q", spec, status)}
 			return false, nil
+		}
+		usernames, err := r.registrations(ctx)
+		if err != nil {
+			last = []string{"read registrations: " + safeKubernetesAPIError(err)}
+			return false, nil
+		}
+		for confirm := 1; confirm <= 2; confirm++ {
+			nodes, err := r.core.Nodes().List(ctx, metav1.ListOptions{})
+			if err != nil {
+				last = []string{"list Nodes: " + safeKubernetesAPIError(err)}
+				return false, nil
+			}
+			if names := machineBackedWindowsNodes(nodes.Items); len(names) != 0 {
+				return false, fmt.Errorf("Machine-backed Windows Nodes appeared during key rotation: %v", names)
+			}
+			if last, err = byohNodesKeyMismatches(nodes.Items, key, usernames); err != nil || len(last) != 0 {
+				return false, err
+			}
 		}
 		return true, nil
 	})
@@ -391,12 +404,80 @@ func (r *byohKeyRotation) waitForKey(ctx context.Context, key []byte, label stri
 	return nil
 }
 
+// restoreBeforeDeconfigure reports whether cleanup must restore the original key before
+// withdrawing the registration. That is the case when the replacement Secret was written
+// but WMCO never converged the username annotations onto it: the annotations still hold
+// the original key, so deconfiguration with the replacement Secret cannot decrypt them
+// and would strand the host with a registration that no key in the cluster can unwind.
+func (r *byohKeyRotation) restoreBeforeDeconfigure() bool {
+	return r.rotated && !r.converged
+}
+
 func (r *byohKeyRotation) rotate(ctx context.Context) error {
 	r.rotated = true
 	if err := r.setSecret(ctx, r.replacement); err != nil {
 		return err
 	}
-	return r.waitForKey(ctx, r.replacement, "replacement")
+	if err := r.waitForKey(ctx, r.replacement, "replacement"); err != nil {
+		return err
+	}
+	r.converged = true
+	return nil
+}
+
+// byohKeyRotationCleanup brings the cluster and the reserved host back to a safe state after
+// the key rotation spec ends, in the order the rotation state requires. It is a named,
+// error-returning function so the ordering itself stays unit-testable.
+//
+// When a replacement Secret was written but WMCO never converged the username annotations
+// onto it, the annotations still hold the original key: withdrawing the registration first
+// would leave annotations no key in the cluster can decrypt. Restore and confirm the
+// original key while the registration is still present, then deconfigure. After a confirmed
+// rotation the order is reversed: WMCO reaches the host with the key currently in the
+// Secret, so deconfiguration finishes before the original key is restored. A deconfigure
+// failure with the registration intact still restores the original key (the host was never
+// withdrawn); a deconfigure failure after withdrawal keeps the reservation and reports, so
+// the key-mutated host is never released unproven.
+func byohKeyRotationCleanup(ctx context.Context, lifecycle *suppliedBYOHLifecycle, rotation *byohKeyRotation) error {
+	if !lifecycle.cleanupDeconfigured {
+		if rotation != nil && rotation.restoreBeforeDeconfigure() {
+			e2e.Logf("BYOH key rotation: rotation not confirmed; restoring the original key before deconfiguration for host %s", lifecycle.address)
+			if err := rotation.restore(ctx); err != nil {
+				e2e.Logf("BYOH key rotation: pre-deconfiguration key restore finished for host %s: %v", lifecycle.address, err)
+				return fmt.Errorf("original private key must be restored while the registration is intact: %w", err)
+			}
+			e2e.Logf("BYOH key rotation: pre-deconfiguration key restore finished for host %s", lifecycle.address)
+		}
+		// Rotation has converged (or was never attempted), so WMCO can reach the host
+		// with the key currently in the Secret: finish any pending deconfiguration
+		// before restoring the original key and its annotations.
+		if err := lifecycle.deconfigure(ctx); err != nil {
+			registered, regErr := lifecycle.registrationPresent(ctx)
+			if regErr != nil {
+				e2e.Logf("BYOH key rotation: could not read the registration after deconfiguration failure: %v", regErr)
+			}
+			if regErr == nil && registered {
+				// The host was never withdrawn, so WMCO can still re-encrypt the
+				// username annotations. Restore the original key before it is disposed.
+				e2e.Logf("BYOH key rotation: deconfiguration failed before withdrawal; restoring the original key for host %s: %v", lifecycle.address, err)
+				if restoreErr := rotation.restore(ctx); restoreErr != nil {
+					e2e.Logf("BYOH key rotation: pre-withdrawal key restore finished: %v", restoreErr)
+					return fmt.Errorf("original private key must be restored while the registration is intact: %w", restoreErr)
+				}
+				e2e.Logf("BYOH key rotation: pre-withdrawal key restore finished for host %s", lifecycle.address)
+				return nil
+			}
+			e2e.Logf("BYOH key rotation: deferred deconfiguration failed; skipping key restore and retaining host %s: %v", lifecycle.address, err)
+			return nil
+		}
+		lifecycle.cleanupDeconfigured = true
+	}
+	if err := rotation.restore(ctx); err != nil {
+		e2e.Logf("BYOH key rotation: deferred key restore finished: %v", err)
+		return fmt.Errorf("original private key and BYOH annotations must be restored: %w", err)
+	}
+	e2e.Logf("BYOH key rotation: deferred key restore finished for host %s", lifecycle.address)
+	return nil
 }
 
 func (r *byohKeyRotation) restore(ctx context.Context) error {
