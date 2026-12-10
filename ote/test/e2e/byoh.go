@@ -8,6 +8,8 @@ import (
 	g "github.com/onsi/ginkgo/v2"
 	o "github.com/onsi/gomega"
 	compat_otp "github.com/openshift/origin/test/extended/util/compat_otp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
 )
 
@@ -131,6 +133,71 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 		g.By("Release the reservation; the key-mutated host stays allocated for Terraform teardown")
 		o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
 	}, g.SpecTimeout(55*time.Minute), g.FlakeAttempts(1))
+
+	// The containerd directory hosts the mirror registry configuration, so with a
+	// mirror set present the directory proves WMCO reconciled registry configuration
+	// onto the host while it was configured, and its removal proves deconfiguration
+	// unwound it.
+	g.It("Author:rrasouli-OCP-82694 BYOH deconfiguration removes the containerd directory [BYOHPool][Serial][Disruptive]",
+		g.SpecTimeout(55*time.Minute), g.FlakeAttempts(1), func(ctx g.SpecContext) {
+			if !byohLifecycleOptIn(os.Getenv("TEST_SUITE")) {
+				g.Skip("requires the dedicated provisioner-supplied BYOH job")
+			}
+			lifecycle, err := newSuppliedBYOHLifecycle(ctx, oc.AdminKubeClient().CoreV1())
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to initialize supplied BYOH lifecycle")
+			e2e.Logf("BYOH containerd: test attempt started for host %s", lifecycle.address)
+
+			dyn := oc.AdminDynamicClient()
+			// Registered first so it runs last: the mirror set must stay present through deconfiguration.
+			g.DeferCleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				if err := dyn.Resource(byohIDMSGVR).Delete(cleanupCtx, byohContainerdIDMSName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+					e2e.Logf("BYOH containerd: failed to delete ImageDigestMirrorSet %s: %v", byohContainerdIDMSName, err)
+				}
+			})
+			g.DeferCleanup(func() {
+				if !lifecycle.mutated {
+					return
+				}
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer cancel()
+				err := lifecycle.cleanup(cleanupCtx)
+				e2e.Logf("BYOH containerd: deferred cleanup finished for host %s: %v", lifecycle.address, err)
+				o.Expect(err).To(o.Succeed(), "selected host remains reserved for Terraform teardown on failure")
+			})
+
+			g.By("Reset the pre-registered host")
+			o.Expect(lifecycle.prepareForRegistration(ctx)).To(o.Succeed(), "failed to deconfigure the initial registration")
+
+			g.By("Apply the synthetic ImageDigestMirrorSet before registration")
+			_, err = dyn.Resource(byohIDMSGVR).Create(ctx, byohContainerdIDMS(), metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
+				// The update must carry the stored resourceVersion; the freshly built object has none.
+				current, getErr := dyn.Resource(byohIDMSGVR).Get(ctx, byohContainerdIDMSName, metav1.GetOptions{})
+				if getErr != nil {
+					err = getErr
+				} else {
+					wanted := byohContainerdIDMS()
+					wanted.SetResourceVersion(current.GetResourceVersion())
+					_, err = dyn.Resource(byohIDMSGVR).Update(ctx, wanted, metav1.UpdateOptions{})
+				}
+			}
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to apply the synthetic ImageDigestMirrorSet")
+
+			g.By("Register the host so WMCO writes the containerd registry configuration")
+			o.Expect(lifecycle.register(ctx)).To(o.Succeed(), "failed to register the host with the mirror set present")
+			o.Expect(waitBYOHContainerdPath(ctx, lifecycle, true)).To(o.Succeed(), "containerd directory must exist while the host is configured")
+			o.Expect(waitBYOHContainerdMirror(ctx, lifecycle)).To(o.Succeed(), "WMCO must reconcile the synthetic mirror onto the host")
+
+			g.By("Deconfigure the host and verify the containerd directory is removed")
+			o.Expect(lifecycle.deconfigure(ctx)).To(o.Succeed(), "failed to deconfigure the host")
+			lifecycle.cleanupDeconfigured = true
+			o.Expect(waitBYOHContainerdPath(ctx, lifecycle, false)).To(o.Succeed(), "containerd directory must be absent after deconfiguration")
+
+			g.By("Release the reservation")
+			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
+		})
 })
 
 func byohLifecycleOptIn(suite string) bool {
