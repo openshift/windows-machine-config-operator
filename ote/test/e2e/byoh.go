@@ -30,7 +30,10 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 				return
 			}
 			e2e.Logf("BYOH lifecycle: deferred cleanup started for host %s", lifecycle.address)
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			// The context must cover the full withdrawal wait: WMCO's Node removal can
+			// lag more than ten minutes behind the deconfiguration, and the deferred
+			// cleanup's own budget is the only deadline that applies on this path.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 			defer cancel()
 			err := lifecycle.cleanup(cleanupCtx)
 			e2e.Logf("BYOH lifecycle: deferred cleanup finished for host %s: %v", lifecycle.address, err)
@@ -67,7 +70,9 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 				e2e.Logf("BYOH key rotation: key restoration not confirmed; retaining reservation for host %s", lifecycle.address)
 				return
 			}
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			// The context must cover the full withdrawal wait behind the restore: the
+			// deferred cleanup's own budget is the only deadline on this path.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 			defer cancel()
 			err := lifecycle.cleanup(cleanupCtx)
 			e2e.Logf("BYOH key rotation: deferred host cleanup finished for host %s: %v", lifecycle.address, err)
@@ -88,7 +93,10 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 		// Registered before the restore so it runs after every restore attempt.
 		g.DeferCleanup(func() { rotation.dispose() })
 		g.DeferCleanup(func() {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+			// The combined rotation cleanup first restores the original key (up to
+			// its own restore wait) and then runs the deconfiguration and withdrawal
+			// wait, so the budget must cover both, not one of them.
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
 			defer cancel()
 			o.Expect(byohKeyRotationCleanup(cleanupCtx, lifecycle, rotation)).To(o.Succeed(),
 				"BYOH key rotation cleanup must restore the original key and deconfigure the host")
@@ -129,15 +137,21 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.DeferCleanup(func() {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 				defer cancel()
-				if err := dyn.Resource(byohIDMSGVR).Delete(cleanupCtx, byohContainerdIDMSName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				err := dyn.Resource(byohIDMSGVR).Delete(cleanupCtx, byohContainerdIDMSName, metav1.DeleteOptions{})
+				// NotFound is the already-clean result; any other failure leaves a
+				// cluster-scoped object behind, so fail the suite instead of passing.
+				if err != nil && !apierrors.IsNotFound(err) {
 					e2e.Logf("BYOH containerd: failed to delete ImageDigestMirrorSet %s: %v", byohContainerdIDMSName, err)
+					o.Expect(err).NotTo(o.HaveOccurred(), "failed to clean up the synthetic ImageDigestMirrorSet")
 				}
 			})
 			g.DeferCleanup(func() {
 				if !lifecycle.mutated {
 					return
 				}
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				// Sized to cover the full withdrawal wait: the deferred cleanup is the
+				// only deadline on this path.
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 				defer cancel()
 				err := lifecycle.cleanup(cleanupCtx)
 				e2e.Logf("BYOH containerd: deferred cleanup finished for host %s: %v", lifecycle.address, err)
@@ -170,7 +184,13 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.By("Deconfigure the host and verify the containerd directory is removed")
 			o.Expect(lifecycle.deconfigure(ctx)).To(o.Succeed(), "failed to deconfigure the host")
 			lifecycle.cleanupDeconfigured = true
-			o.Expect(waitBYOHContainerdPath(ctx, lifecycle, false)).To(o.Succeed(), "containerd directory must be absent after deconfiguration")
+			err = waitBYOHContainerdPath(ctx, lifecycle, false)
+			if err != nil {
+				// Reservation release is gated on proven cleanup: an unproven-clean
+				// host must stay allocated for Terraform teardown instead.
+				lifecycle.retainReservation = true
+			}
+			o.Expect(err).NotTo(o.HaveOccurred(), "containerd directory must be absent after deconfiguration")
 
 			g.By("Release the reservation")
 			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
