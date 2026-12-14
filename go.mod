@@ -1,6 +1,6 @@
 module github.com/openshift/windows-machine-config-operator
 
-go 1.24.13
+go 1.25.0
 
 replace (
 	// pin latest version compatible with go1.24
