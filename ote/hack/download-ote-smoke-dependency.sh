@@ -13,7 +13,7 @@ fi
 # OTE PR #86 is outside Go's usual upstream branch and tag fetch. Make
 # its pinned commit visible to Go while it verifies the checked-in go.sum.
 source_dir=$(mktemp -d)
-trap 'rm -r -- "${source_dir}"' EXIT
+trap 'rm -rf -- "${source_dir}"' EXIT
 git init --bare -q "${source_dir}"
 git -C "${source_dir}" fetch -q "https://${module}" "${commit}:refs/heads/ote-mirror-smoke"
 
