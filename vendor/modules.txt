@@ -252,8 +252,8 @@ github.com/google/cel-go/interpreter
 github.com/google/cel-go/interpreter/functions
 github.com/google/cel-go/parser
 github.com/google/cel-go/parser/gen
-# github.com/google/gnostic-models v0.7.1
-## explicit; go 1.22
+# github.com/google/gnostic-models v0.7.1 => github.com/google/gnostic-models v0.7.2
+## explicit; go 1.24
 github.com/google/gnostic-models/compiler
 github.com/google/gnostic-models/extensions
 github.com/google/gnostic-models/jsonschema
@@ -1515,6 +1515,7 @@ sigs.k8s.io/yaml/kyaml
 # github.com/go-openapi/jsonreference => github.com/go-openapi/jsonreference v0.21.4
 # github.com/golang-jwt/jwt/v4 => github.com/golang-jwt/jwt/v4 v4.5.2
 # github.com/golang-jwt/jwt/v5 => github.com/golang-jwt/jwt/v5 v5.2.2
+# github.com/google/gnostic-models => github.com/google/gnostic-models v0.7.2
 # golang.org/x/crypto => github.com/openshift-sustaining/crypto v0.48.0-sec.3
 # k8s.io/api => k8s.io/api v0.34.10
 # k8s.io/apiextensions-apiserver => k8s.io/apiextensions-apiserver v0.34.10
