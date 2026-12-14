@@ -5,6 +5,8 @@ go 1.25.0
 replace (
 	// pin latest version compatible with go1.25 (v1.0.1+ requires go1.26)
 	github.com/go-openapi/jsonpointer => github.com/go-openapi/jsonpointer v1.0.0
+	// pin latest version compatible with go1.25 (v1.0.2+ requires go1.26)
+	github.com/go-openapi/jsonreference => github.com/go-openapi/jsonreference v1.0.1
 	// fix CVE-2025-30204 transitive deps still using older v4. Remove once `go mod graph` shows only 4.5.2 or higher
 	github.com/golang-jwt/jwt/v4 => github.com/golang-jwt/jwt/v4 v4.5.2
 	// pin latest version compatible with go1.24 (v0.7.3+ requires go1.26)
@@ -21,8 +23,8 @@ require (
 	github.com/coreos/ignition/v2 v2.23.0
 	github.com/go-imports-organizer/goio v1.5.0
 	github.com/go-logr/logr v1.4.4
-	github.com/openshift/api v0.0.0-20260923123118-eb96322bf522
-	github.com/openshift/client-go v0.0.0-20251205093018-96a6cbc1420c
+	github.com/openshift/api v0.0.0-20261204185120-aacf1d5a2320
+	github.com/openshift/client-go v0.0.0-20261206192836-248759ce35fa
 	github.com/openshift/library-go v0.0.0-20261001183022-40a8b053be93
 	github.com/operator-framework/api v0.16.0
 	github.com/operator-framework/operator-lib v0.4.0
@@ -38,9 +40,9 @@ require (
 	golang.org/x/crypto v0.55.0
 	golang.org/x/mod v0.38.0
 	golang.org/x/sys v0.47.0
-	k8s.io/api v0.34.12
-	k8s.io/apimachinery v0.34.12
-	k8s.io/client-go v0.34.12
+	k8s.io/api v0.34.13
+	k8s.io/apimachinery v0.34.13
+	k8s.io/client-go v0.34.13
 	k8s.io/cloud-provider v0.34.12
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/kubectl v0.34.12
