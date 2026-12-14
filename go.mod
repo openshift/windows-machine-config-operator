@@ -3,12 +3,16 @@ module github.com/openshift/windows-machine-config-operator
 go 1.25.0
 
 replace (
+	// pin latest version compatible with go1.25 (v1.0.1+ requires go1.26)
+	github.com/go-openapi/jsonpointer => github.com/go-openapi/jsonpointer v1.0.0
 	// fix CVE-2025-30204 transitive deps still using older v4. Remove once `go mod graph` shows only 4.5.2 or higher
 	github.com/golang-jwt/jwt/v4 => github.com/golang-jwt/jwt/v4 v4.5.2
 	// pin latest version compatible with go1.24 (v0.7.3+ requires go1.26)
 	github.com/google/gnostic-models => github.com/google/gnostic-models v0.7.2
 	// pin latest version compatible with  go1.25 and k8s v0.34.x (newer requires go1.27 / structured-merge-diff v7)
 	k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20260821135717-be32def86098
+	// pin latest version compatible with go1.25 (newer requires go1.26)
+	k8s.io/utils => k8s.io/utils v0.0.0-20261021105327-fa69c82f6afd
 )
 
 require (

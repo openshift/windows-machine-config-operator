@@ -174,7 +174,7 @@ github.com/go-logr/stdr
 # github.com/go-logr/zapr v1.3.0
 ## explicit; go 1.18
 github.com/go-logr/zapr
-# github.com/go-openapi/jsonpointer v1.0.0
+# github.com/go-openapi/jsonpointer v1.0.0 => github.com/go-openapi/jsonpointer v1.0.0
 ## explicit; go 1.25.0
 github.com/go-openapi/jsonpointer
 github.com/go-openapi/jsonpointer/jsonname
@@ -1349,7 +1349,7 @@ k8s.io/kubelet/config/v1beta1
 ## explicit; go 1.24.0
 k8s.io/kubernetes/pkg/credentialprovider
 k8s.io/kubernetes/pkg/features
-# k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
+# k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3 => k8s.io/utils v0.0.0-20261021105327-fa69c82f6afd
 ## explicit; go 1.25
 k8s.io/utils/buffer
 k8s.io/utils/clock
@@ -1515,6 +1515,8 @@ sigs.k8s.io/structured-merge-diff/v6/value
 ## explicit; go 1.22
 sigs.k8s.io/yaml
 sigs.k8s.io/yaml/kyaml
+# github.com/go-openapi/jsonpointer => github.com/go-openapi/jsonpointer v1.0.0
 # github.com/golang-jwt/jwt/v4 => github.com/golang-jwt/jwt/v4 v4.5.2
 # github.com/google/gnostic-models => github.com/google/gnostic-models v0.7.2
 # k8s.io/kube-openapi => k8s.io/kube-openapi v0.0.0-20260821135717-be32def86098
+# k8s.io/utils => k8s.io/utils v0.0.0-20261021105327-fa69c82f6afd
