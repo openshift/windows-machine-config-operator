@@ -1,6 +1,9 @@
-FROM brew.registry.redhat.io/rh-osbs/openshift-golang-builder:rhel_9_1.25@sha256:c5d1bbc9c6ba9403017a30c2c71e9e28c9f43ffed2e60573a6de20e8ac753689 as build
+# Build hybrid-overlay-node.exe in a dedicated stage. ovn-kubernetes requires
+# go>=1.26, while the rest of WMCO is built with go1.25. Isolating the ovn build
+# to its own go1.26 stage keeps the remaining components on go1.25.
+FROM brew.registry.redhat.io/rh-osbs/openshift-golang-builder:rhel_9_1.26 as ovn-build
 
-LABEL stage=build
+LABEL stage=ovn-build
 
 # Silence go compliance shim output
 ENV GO_COMPLIANCE_INFO=0
@@ -22,6 +25,31 @@ WORKDIR /build/windows-machine-config-operator/ovn-kubernetes/
 COPY ovn-kubernetes/ .
 WORKDIR /build/windows-machine-config-operator/ovn-kubernetes/go-controller/
 RUN make windows
+
+FROM brew.registry.redhat.io/rh-osbs/openshift-golang-builder:rhel_9_1.25@sha256:c5d1bbc9c6ba9403017a30c2c71e9e28c9f43ffed2e60573a6de20e8ac753689 as build
+
+LABEL stage=build
+
+# Silence go compliance shim output
+ENV GO_COMPLIANCE_INFO=0
+ENV GO_COMPLIANCE_DEBUG=0
+
+# Set go toolchain to local, this prevents it from
+# downloading the latest version
+ENV GOTOOLCHAIN=local
+
+ENV GOEXPERIMENT=strictfipsruntime
+
+RUN go version
+
+WORKDIR /build/windows-machine-config-operator/
+COPY .git .git
+
+# hybrid-overlay-node.exe is built with go1.26 in the ovn-build stage (ovn-kubernetes
+# requires go>=1.26); copy the artifact into this (go1.25) build stage.
+COPY --from=ovn-build \
+    /build/windows-machine-config-operator/ovn-kubernetes/go-controller/_output/go/bin/windows/hybrid-overlay-node.exe \
+    /build/windows-machine-config-operator/ovn-kubernetes/go-controller/_output/go/bin/windows/hybrid-overlay-node.exe
 
 # Build promu utility tool, needed to build the windows_exporter.exe metrics binary
 WORKDIR /build/windows-machine-config-operator/promu/
