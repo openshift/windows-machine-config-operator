@@ -87,8 +87,11 @@ if(Get-Command Get-HnsNetwork -ErrorAction SilentlyContinue){
   if(-not $base){Write-Output 'BYOH_BASE_OVERLAY_MISSING';exit 1};
   if(-not $overlay){Write-Output 'BYOH_OVERLAY_MISSING';exit 1}
 }else{
-  $adapters=@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Name -like 'vEthernet*' -and $_.Name -ne 'vEthernet (nat)'});
-  if($adapters.Count -eq 0){Write-Output 'BYOH_OVERLAY_ADAPTER_MISSING';exit 1}
+  $names=@(Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object {$_.Name});
+  $base=[bool]($names | Where-Object {$_ -like '*BaseOVNKubernetesHybridOverlayNetwork*'});
+  $main=[bool]($names | Where-Object {$_ -like '*OVNKubernetesHybridOverlayNetwork*' -and $_ -notlike '*Base*'});
+  if(-not $base){Write-Output 'BYOH_BASE_OVERLAY_ADAPTER_MISSING';exit 1};
+  if(-not $main){Write-Output 'BYOH_OVERLAY_ADAPTER_MISSING';exit 1}
 };
 Write-Output 'BYOH_OK'`
 
@@ -169,6 +172,15 @@ func (f *suppliedBYOHLifecycle) ensureHostDNSName(ctx context.Context) (string, 
 	return alias, nil
 }
 
+// workloadPageCurlArgs builds the in-cluster probe of the workload's page. The
+// curl is bounded by --connect-timeout and --max-time: the poll deadline cannot
+// interrupt an exec already blocked on the transport, so a blackholed pod IP
+// must cost one bounded probe, not an unbounded hang that outlives the poll
+// budget and even the spec deadline.
+func workloadPageCurlArgs(podIP string) []string {
+	return []string{"curl", "-s", "--connect-timeout", "5", "--max-time", "10", net.JoinHostPort(podIP, "80")}
+}
+
 // waitForWorkloadPage polls the workload's page over the cluster network until the
 // listener actually serves it: a Running pod's HTTP listener can come up
 // measurably after the container reports ready, and readiness alone must not fail
@@ -176,7 +188,7 @@ func (f *suppliedBYOHLifecycle) ensureHostDNSName(ctx context.Context) (string, 
 func waitForWorkloadPage(oc *exutil.CLI, podIP string) (string, error) {
 	var page string
 	err := wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 2*time.Minute, true, func(context.Context) (bool, error) {
-		out, curlErr := execInPod(oc, wmcoNamespace, wmcoDeployment, "curl", "-s", net.JoinHostPort(podIP, "80"))
+		out, curlErr := execInPod(oc, wmcoNamespace, wmcoDeployment, workloadPageCurlArgs(podIP)...)
 		if curlErr != nil || !strings.Contains(out, "Windows Container Web Server") {
 			return false, nil
 		}
