@@ -198,9 +198,15 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 
 	// OCP-42496 registers the reserved host through a DNS alias of its pool address
 	// instead of the address itself, proves the DNS registration converged on the
-	// same physical host, and serves a workload on it before deconfiguring.
+	// same physical host, and serves a workload on it before deconfiguring. The
+	// spec deadline equals the suite's 70-minute per-test budget: the worst case
+	// -- a temporary pool-address bootstrap plus two full DNS registration and
+	// withdrawal cycles, each with a 20-minute convergence wait -- cannot fit
+	// under a tighter spec-level cap, and Ginkgo applies the earlier of the two
+	// deadlines, so a smaller SpecTimeout would silently re-tighten the budget
+	// the suite already declares.
 	g.It("Author:rrasouli-OCP-42496 BYOH host is configurable through a DNS registration [BYOHPool][Serial][Disruptive]",
-		g.SpecTimeout(55*time.Minute), g.FlakeAttempts(1), func(ctx g.SpecContext) {
+		g.SpecTimeout(70*time.Minute), g.FlakeAttempts(1), func(ctx g.SpecContext) {
 			if !byohLifecycleOptIn(os.Getenv("TEST_SUITE")) {
 				g.Skip("requires the dedicated provisioner-supplied BYOH job")
 			}

@@ -78,6 +78,15 @@ type suppliedBYOHLifecycle struct {
 	// bootstrap never proves it, and its withdrawal must not get stuck behind the
 	// probe.
 	hostConfiguredProven bool
+	// hostConfiguredReceived records that the attempt received the host already
+	// configured: the registration present and a converged Ready Node. Such a
+	// registration is not this attempt's own unfinished write, so the cleanup
+	// must withdraw it through the full configured-host probe like the merge
+	// base did -- the probe-tolerant silent withdrawal is reserved for
+	// registrations this attempt inserted. The flag is spent once the attempt
+	// deconfigures the host: a later failed bootstrap then legitimately uses the
+	// tolerant path again.
+	hostConfiguredReceived bool
 	// deconfiguredProof, when wired by a spec, gates the ownership release on a
 	// direct host-side deconfiguration check (services, directories, networks).
 	// The proof runs once in cleanup after the registrations are withdrawn.
@@ -141,7 +150,7 @@ func suppliedHost(pool, instances *corev1.ConfigMap, jobID string) (string, stri
 			if ip == nil || ip.To4() == nil || ip.String() != address {
 				return "", "", "", fmt.Errorf("producer record %s requires a canonical IPv4 address", address)
 			}
-		} else if address == "" || len(strings.Fields(address)) != 1 {
+		} else if address == "" || len(address) > 253 || !dnsNamePattern.MatchString(address) {
 			return "", "", "", fmt.Errorf("producer record %s requires a canonical DNS address", address)
 		}
 		if fields["status"] == "available" && (fields["test-id"] != "" || fields["allocated-at"] != "") {
@@ -253,6 +262,10 @@ func newSuppliedBYOHLifecycle(ctx context.Context, core corev1client.CoreV1Inter
 	}
 	if f.node != nil {
 		f.initialUID = f.node.UID
+		// A Ready Node over an existing registration means the host arrived
+		// configured: its withdrawal later must run the configured-host probe,
+		// exactly like the merge base's deconfigure did.
+		f.hostConfiguredReceived = true
 	}
 	if err = f.noWorkloads(ctx); err != nil {
 		return nil, err
@@ -271,6 +284,10 @@ func newSuppliedBYOHLifecycle(ctx context.Context, core corev1client.CoreV1Inter
 		}
 	}
 	reserved.Data[f.address] = strings.Join(lines, "\n")
+	// The pre-claim snapshot is kept for the rollback below: the pool claim and
+	// the instances ownership transfer are a two-object handoff, and a transfer
+	// failure must not leave the claim stranded when no lifecycle is returned.
+	preClaim := f.pool.DeepCopy()
 	// One atomic claim. Retain it until cleanup proves the host is safe to retry.
 	if f.pool, err = cm.Update(ctx, reserved, metav1.UpdateOptions{}); err != nil {
 		return nil, fmt.Errorf("pool claim uncertain or conflicted; no host changes attempted: %w", err)
@@ -283,14 +300,26 @@ func newSuppliedBYOHLifecycle(ctx context.Context, core corev1client.CoreV1Inter
 	if previous := f.instances.Annotations[lifecycleOwner]; previous != "" && previous != f.owner {
 		claimed := f.instances.DeepCopy()
 		claimed.Annotations[lifecycleOwner] = f.owner
-		updated, err := cm.Update(ctx, claimed, metav1.UpdateOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("instances ownership transfer uncertain; no host changes attempted: %w", err)
-		}
-		if updated.UID != f.instances.UID || updated.Annotations[lifecycleOwner] != f.owner || !maps.Equal(updated.Data, f.instances.Data) {
+		updated, transferErr := cm.Update(ctx, claimed, metav1.UpdateOptions{})
+		if transferErr == nil && (updated.UID != f.instances.UID || updated.Annotations[lifecycleOwner] != f.owner || !maps.Equal(updated.Data, f.instances.Data)) {
 			// The update response was fine but the readback guard was not: name the
 			// failing guard instead of wrapping the nil update error.
-			return nil, fmt.Errorf("instances ownership transfer conflicted; no host changes attempted: UID=%s owner=%s dataEqual=%t", updated.UID, updated.Annotations[lifecycleOwner], maps.Equal(updated.Data, f.instances.Data))
+			transferErr = fmt.Errorf("instances ownership transfer conflicted; UID=%s owner=%s dataEqual=%t", updated.UID, updated.Annotations[lifecycleOwner], maps.Equal(updated.Data, f.instances.Data))
+		}
+		if transferErr != nil {
+			// Roll the pool claim back to its pre-claim shape: the constructor
+			// returns no lifecycle, so no DeferCleanup can unwind the claim, and a
+			// stranded allocation would survive until the job ends. The rollback
+			// runs against the committed claim's resource version; a rollback
+			// failure joins the error, and the reservation stays same-job
+			// adoptable either way.
+			rolledBack := f.pool.DeepCopy()
+			rolledBack.Annotations = preClaim.Annotations
+			rolledBack.Data[f.address] = preClaim.Data[f.address]
+			if _, rbErr := cm.Update(ctx, rolledBack, metav1.UpdateOptions{}); rbErr != nil {
+				return nil, errors.Join(fmt.Errorf("instances ownership transfer failed and the pool claim rollback also failed; the reservation stays claimed for same-job adoption"), transferErr, rbErr)
+			}
+			return nil, errors.Join(fmt.Errorf("instances ownership transfer failed; the pool claim was rolled back"), transferErr)
 		}
 		f.instances = updated
 		e2e.Logf("BYOH lifecycle: transferred registration ownership from previous attempt %s for host %s", previous, f.address)
@@ -367,9 +396,20 @@ func nodeAddressMatches(address corev1.NodeAddress, wanted, addressType string) 
 	return false
 }
 
+// dnsNamePattern is the DNS allow-list for registration keys and DNS-typed
+// producer records: an RFC 1123 name of dot-separated labels -- ASCII letters,
+// digits and hyphens, each 1-63 characters long, neither starting nor ending
+// with a hyphen. It is deliberately stricter than the SSH relay pattern: a
+// windows-instances key is a ConfigMap data key and a registration address,
+// never an SSH endpoint, so address forms only the SSH transport understands
+// (port or zone suffixes, underscores) are rejected here. An invalid recorded
+// alias therefore falls back to the bootstrap re-derivation instead of
+// reaching the API as a key it would reject.
+var dnsNamePattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+
 // registrationAddressType classifies a windows-instances registration key under the
 // producer records' rules: a canonical IPv4 address is an IP registration, any other
-// single valid name token is a DNS registration.
+// valid DNS name is a DNS registration.
 func registrationAddressType(key string) (string, error) {
 	if ip := net.ParseIP(key); ip != nil {
 		if ip.To4() == nil || ip.String() != key {
@@ -377,7 +417,7 @@ func registrationAddressType(key string) (string, error) {
 		}
 		return "ip", nil
 	}
-	if key == "" || len(strings.Fields(key)) != 1 || !relayAddressPattern.MatchString(key) {
+	if key == "" || len(key) > 253 || !dnsNamePattern.MatchString(key) {
 		return "", fmt.Errorf("registration key %s is not a valid DNS name", key)
 	}
 	return "dns", nil
@@ -521,7 +561,8 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 	if err != nil {
 		return err
 	}
-	if cm.UID != f.instances.UID || !maps.Equal(cm.Data, f.instances.Data) || cm.Annotations[lifecycleOwner] != f.instances.Annotations[lifecycleOwner] {
+	if cm.UID != f.instances.UID || !maps.Equal(cm.Data, f.instances.Data) || cm.Annotations[lifecycleOwner] != f.instances.Annotations[lifecycleOwner] ||
+		cm.Annotations[lifecycleTeardown] != f.instances.Annotations[lifecycleTeardown] {
 		return fmt.Errorf("registration set or ownership changed; refusing update")
 	}
 	if err := f.authority(ctx); err != nil {
@@ -541,6 +582,12 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 			f.node = node
 		}
 	} else {
+		// An alias key: it must never be a pool key other than the reserved
+		// address -- writing one would overwrite another pool host's registration
+		// and read back as confirmed.
+		if _, reserved := f.pool.Data[key]; reserved {
+			return fmt.Errorf("alias %s is another pool host's registration key", key)
+		}
 		// An alias key: the Node check runs against the alias's own address view,
 		// and an insertion additionally refuses while the reserved host is still a
 		// Node under its pool address, so WMCO never observes two live
@@ -567,6 +614,19 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 		}
 		if !present && f.node == nil {
 			f.node = node
+			if f.node == nil {
+				// The workload guard below refuses bound Pods through the
+				// tracked Node. When the Node does not (yet) publish the
+				// alias, resolve it through the pool-address view instead,
+				// under the reservation's own address type: otherwise the
+				// guard is skipped on exactly the withdrawal that removes
+				// the alias, and a bound Pod would be drained unrefused.
+				resolved, resolveErr := f.hostNodeOfAddress(ctx, f.address, f.addressType)
+				if resolveErr != nil {
+					return resolveErr
+				}
+				f.node = resolved
+			}
 		}
 	}
 	if err := f.noWorkloads(ctx); err != nil {
@@ -646,6 +706,32 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 	}
 	// Uncertain: keep the last confirmed state and refuse to proceed on it.
 	return errors.Join(fmt.Errorf("registration update not confirmed; reservation retained"), updateErr, readErr)
+}
+
+// expectedWithdrawalAnnotations reports whether the live windows-instances
+// annotations are consistent with this attempt's own state at an absent-key
+// reconciliation. Two outcomes are its own; anything else is foreign drift and
+// is adopted by no one. Either the live annotations equal the last confirmed
+// state -- the key was never written, or a previous confirmed cycle already
+// withdrew it -- or they are the exact result of this attempt's own
+// committed-but-unconfirmed withdrawal, whose bounded readback expired after
+// the write landed: that write stamps this attempt's ownership, plus the
+// teardown marker a proof-gated lifecycle's withdrawal also stamps. Refusing
+// the latter would strand the cleanup behind a state this attempt itself
+// produced.
+func (f *suppliedBYOHLifecycle) expectedWithdrawalAnnotations(live map[string]string) bool {
+	if maps.Equal(f.instances.Annotations, live) {
+		return true
+	}
+	expected := maps.Clone(f.instances.Annotations)
+	if expected == nil {
+		expected = map[string]string{}
+	}
+	expected[lifecycleOwner] = f.owner
+	if f.deconfiguredProof != nil {
+		expected[lifecycleTeardown] = f.owner
+	}
+	return maps.Equal(expected, live)
 }
 
 func (f *suppliedBYOHLifecycle) reset(ctx context.Context) error {
@@ -788,18 +874,29 @@ func (f *suppliedBYOHLifecycle) deconfigureKey(ctx context.Context, key string) 
 		// withdrawal of this key: a reusable host's entry touched, a foreign key
 		// appearing, or any annotation drift is adopted by no one -- the reset wait
 		// compares against this snapshot, so accepting the drift would hide it.
+		// The annotation check also accepts the exact result of this attempt's own
+		// committed-but-unconfirmed withdrawal, whose readback may have expired
+		// after the write landed: refusing it would strand the cleanup behind a
+		// state this attempt itself produced.
 		expectedData := maps.Clone(f.instances.Data)
 		delete(expectedData, key)
 		if !maps.Equal(expectedData, cm.Data) {
 			return fmt.Errorf("registration state changed beyond the withdrawn %s; refusing the live state", key)
 		}
-		if !maps.Equal(f.instances.Annotations, cm.Annotations) {
+		if !f.expectedWithdrawalAnnotations(cm.Annotations) {
 			return fmt.Errorf("registration annotations changed while withdrawing %s; refusing the live state", key)
 		}
 		// Keep the cached registration equal to the live one so reset can detect changes.
 		f.instances = cm
 	}
-	return f.reset(ctx)
+	if err := f.reset(ctx); err != nil {
+		return err
+	}
+	// The host is now positively deconfigured under this attempt's control: any
+	// received-configured state is spent, and a later failed bootstrap of this
+	// same attempt legitimately uses the probe-tolerant withdrawal again.
+	f.hostConfiguredReceived = false
+	return nil
 }
 
 func (f *suppliedBYOHLifecycle) register(ctx context.Context) error {
@@ -906,13 +1003,15 @@ func (f *suppliedBYOHLifecycle) withdrawRegistration(ctx context.Context, key st
 		// by the withdrawal of this alias: a reusable host's entry removed or
 		// altered, or any other drift, is adopted by no one -- the later release
 		// comparison and the pool-key allowlist cannot catch it once this snapshot
-		// is accepted.
+		// is accepted. The annotation check also accepts the exact result of this
+		// attempt's own committed-but-unconfirmed withdrawal, whose readback may
+		// have expired after the write landed.
 		expectedData := maps.Clone(f.instances.Data)
 		delete(expectedData, key)
 		if !maps.Equal(expectedData, cm.Data) {
 			return fmt.Errorf("registration state changed beyond the withdrawn alias %s; refusing the live state", key)
 		}
-		if !maps.Equal(f.instances.Annotations, cm.Annotations) {
+		if !f.expectedWithdrawalAnnotations(cm.Annotations) {
 			return fmt.Errorf("registration annotations changed while withdrawing %s; refusing the live state", key)
 		}
 		// Keep the cached registration equal to the live one so the wait detects changes.
@@ -957,12 +1056,26 @@ func (f *suppliedBYOHLifecycle) hostNodeOfAddress(ctx context.Context, wanted, a
 	return found, nil
 }
 
+// nodePublishesAddress reports whether a Node from a snapshot publishes the
+// wanted address under its view type, without any BYOH-label gate: the teardown
+// proof only needs to know that a Node of the host still exists.
+func nodePublishesAddress(node *corev1.Node, wanted, addressType string) bool {
+	for _, address := range node.Status.Addresses {
+		if nodeAddressMatches(address, wanted, addressType) {
+			return true
+		}
+	}
+	return false
+}
+
 // waitForNoHostNode waits until no Node of the reserved host remains, matched by the
-// alias view and the pool-address view: a partially bootstrapped host may never have
-// produced a Node object, so the wait passes only on a positive absence, and a late
-// bootstrap that surfaces a Node keeps the cleanup waiting until WMCO removes it. A
-// matching Node without the BYOH label counts as incomplete removal, not as an
-// abort, and is neither adopted nor mutated.
+// alias view and the pool-address view -- the latter under the reservation's own
+// address type, because a DNS-typed reservation publishes its pool address as
+// InternalDNS or Hostname, never as an InternalIP: a partially bootstrapped host may
+// never have produced a Node object, so the wait passes only on a positive absence,
+// and a late bootstrap that surfaces a Node keeps the cleanup waiting until WMCO
+// removes it. A matching Node without the BYOH label counts as incomplete removal,
+// not as an abort, and is neither adopted nor mutated.
 func (f *suppliedBYOHLifecycle) waitForNoHostNode(ctx context.Context, key string) error {
 	addressType, err := registrationAddressType(key)
 	if err != nil {
@@ -972,20 +1085,32 @@ func (f *suppliedBYOHLifecycle) waitForNoHostNode(ctx context.Context, key strin
 		if err := f.authority(ctx); err != nil {
 			return false, err
 		}
-		for _, view := range []struct {
-			address, addressType string
-		}{{key, addressType}, {f.address, "ip"}} {
-			node, err := f.hostNodeOfAddress(ctx, view.address, view.addressType)
-			if err != nil {
-				return false, err
-			}
-			if node != nil {
+		// The workload guard runs before the Node list: it can wait out transient
+		// unscheduled churn, and a Node that publishes a withdrawn address during
+		// that wait must be seen by the list that certifies the absence -- the
+		// list is the proof, so it must reflect the state at the proof moment,
+		// not a snapshot taken before the guard waited.
+		if err := f.noWorkloads(ctx); err != nil {
+			return false, err
+		}
+		// Both address views are evaluated against one Node-list snapshot: a Node that
+		// appears while address publication is still progressive must not slip
+		// between two separate lookups and leave a false absence proof behind.
+		nodes, err := f.core.Nodes().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		for i := range nodes.Items {
+			node := &nodes.Items[i]
+			for _, view := range []struct {
+				address, addressType string
+			}{{key, addressType}, {f.address, f.addressType}} {
+				if !nodePublishesAddress(node, view.address, view.addressType) {
+					continue
+				}
 				e2e.Logf("BYOH lifecycle: waiting for Node %s of host %s to disappear after the withdrawal of %s", node.Name, f.address, key)
 				return false, nil
 			}
-		}
-		if err := f.noWorkloads(ctx); err != nil {
-			return false, err
 		}
 		// Positive teardown evidence without a tracked identity: no Node of this
 		// host remains in either view, and nothing can schedule onto it.
@@ -1009,17 +1134,46 @@ func (f *suppliedBYOHLifecycle) withdrawRegistrationSilent(ctx context.Context, 
 		return err
 	}
 	if _, registered := cm.Data[key]; registered {
+		if _, cached := f.instances.Data[key]; !cached {
+			// A committed-but-unconfirmed insertion of this attempt's own write:
+			// the temporary pool-address bootstrap can commit while its readback
+			// expires, leaving the cache without the key and the equality guard
+			// refusing the withdrawal forever. Reconcile the exact intended
+			// write before withdrawing, exactly like the alias path does: the
+			// write stamps this attempt's owner and, on a proof-gated lifecycle,
+			// its teardown marker, so both annotations are part of the expected
+			// delta and a missing or foreign marker is not this attempt's write.
+			pending := f.instances.DeepCopy()
+			pending.Data[key] = "username=" + f.username
+			if pending.Annotations == nil {
+				pending.Annotations = map[string]string{}
+			}
+			pending.Annotations[lifecycleOwner] = f.owner
+			if f.deconfiguredProof != nil {
+				pending.Annotations[lifecycleTeardown] = f.owner
+			}
+			if cm.UID != f.instances.UID || !maps.Equal(pending.Data, cm.Data) ||
+				!maps.Equal(pending.Annotations, cm.Annotations) {
+				return fmt.Errorf("registration %s changed beyond this attempt's pending insertion; refusing to withdraw", key)
+			}
+			f.instances = cm
+			e2e.Logf("BYOH lifecycle: reconciled the pending insertion of %s before its withdrawal", key)
+		}
 		return f.setRegistrationKey(ctx, key, false)
 	}
 	// The live state must differ from the last confirmed one only by the
 	// withdrawal of this key: anything else is adopted by no one, and the wait
-	// that follows must not inherit the drift.
+	// that follows must not inherit the drift. The annotation check also accepts
+	// the exact result of this attempt's own committed-but-unconfirmed
+	// withdrawal, whose readback may have expired after the write landed:
+	// refusing it would strand the tolerant cleanup behind a state this attempt
+	// itself produced.
 	expectedData := maps.Clone(f.instances.Data)
 	delete(expectedData, key)
 	if !maps.Equal(expectedData, cm.Data) {
 		return fmt.Errorf("registration state changed beyond the withdrawn %s; refusing the live state", key)
 	}
-	if !maps.Equal(f.instances.Annotations, cm.Annotations) {
+	if !f.expectedWithdrawalAnnotations(cm.Annotations) {
 		return fmt.Errorf("registration annotations changed while withdrawing %s; refusing the live state", key)
 	}
 	// Keep the cached registration equal to the live one so later guards hold.
@@ -1080,6 +1234,21 @@ func (f *suppliedBYOHLifecycle) releaseUnmutatedClaim(ctx context.Context) error
 		e2e.Logf("BYOH lifecycle: unmutated claim of host %s stays: the received registration is still present", f.address)
 		return nil
 	}
+	// A wired direct proof gates the unmutated release exactly as it gates the
+	// mutated one. A handoff host whose cleanliness the previous spec could not
+	// prove keeps no teardown marker, so the unproven state is invisible here:
+	// releasing unread would hand the next attempt (or Terraform) a host the
+	// previous spec retained on purpose. A passing proof releases; a failing
+	// proof retains and marks the reservation.
+	if f.deconfiguredProof != nil && !f.deconfiguredProofPassed {
+		if err := f.deconfiguredProof(ctx); err != nil {
+			if markErr := f.markTeardown(ctx); markErr != nil {
+				return errors.Join(fmt.Errorf("deconfiguration proof failed and the teardown marker could not be persisted; unmutated claim of host %s remains allocated: %w", f.address, err), markErr)
+			}
+			return fmt.Errorf("deconfiguration proof failed; unmutated claim of host %s remains reserved for Terraform teardown: %w", f.address, err)
+		}
+		f.deconfiguredProofPassed = true
+	}
 	if err := f.releaseOwnership(ctx); err != nil {
 		return err
 	}
@@ -1115,16 +1284,22 @@ func (f *suppliedBYOHLifecycle) cleanup(ctx context.Context) error {
 			// retry-handoff state at adoption. The pool-address deconfiguration has
 			// nothing left to do.
 			f.cleanupDeconfigured = true
-		} else if f.hostConfiguredProven {
+		} else if f.hostConfiguredProven || f.hostConfiguredReceived {
+			// The withdrawal runs the configured-host probe: this attempt verified
+			// the host configured, or received it configured (registration present
+			// and a converged Ready Node). A received registration is not this
+			// attempt's own unfinished write, so it must not bypass the probe the
+			// merge base's deconfigure ran.
 			if err := f.deconfigure(ctx); err != nil {
 				return fmt.Errorf("cleanup unproved; selected host remains allocated: %w", err)
 			}
 			f.cleanupDeconfigured = true
 		} else {
-			// The attempt never proved a configured host: a failed bootstrap can
-			// leave the pool-address registration live on a half-configured host,
-			// where the configured-host prerequisite would strand the cleanup.
-			// Withdraw without it and wait for no Node of the host to remain.
+			// The attempt never proved or received a configured host: a failed
+			// bootstrap can leave the pool-address registration live on a
+			// half-configured host, where the configured-host prerequisite would
+			// strand the cleanup. Withdraw without it and wait for no Node of the
+			// host to remain.
 			if err := f.withdrawRegistrationSilent(ctx, f.address); err != nil {
 				return fmt.Errorf("cleanup unproved; selected host remains allocated: %w", err)
 			}
@@ -1174,8 +1349,11 @@ func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
 	}
 	poolOwner := pool.Annotations[lifecycleOwner]
 	// The pool is verified first: its records are the whitelist the registration
-	// check below relies on.
-	if pool.UID != f.pool.UID || (poolOwner != f.owner && poolOwner != "") || !maps.Equal(pool.Data, f.pool.Data) {
+	// check below relies on. The teardown marker is part of the snapshot: a
+	// marker stamped after the last confirmed state is foreign drift, and a
+	// release must never clear it.
+	if pool.UID != f.pool.UID || (poolOwner != f.owner && poolOwner != "") || !maps.Equal(pool.Data, f.pool.Data) ||
+		pool.Annotations[lifecycleTeardown] != f.pool.Annotations[lifecycleTeardown] {
 		return fmt.Errorf("pool ownership or allocation changed during cleanup; refusing release")
 	}
 
@@ -1184,9 +1362,28 @@ func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
 		return err
 	}
 	instanceOwner := instances.Annotations[lifecycleOwner]
-	if instances.UID != f.instances.UID || (instanceOwner != f.owner && instanceOwner != "") ||
-		!maps.Equal(instances.Data, f.instances.Data) || instances.Data[f.address] != "" {
-		return fmt.Errorf("instances ownership or registration changed during cleanup; refusing release")
+	// A committed-but-unconfirmed release from this attempt: the instances
+	// update may have landed while its response was lost, leaving the live
+	// ConfigMap in the released shape (owner and teardown markers cleared,
+	// data and UID intact) while the cached snapshot still carries them.
+	// Refusing that shape forever would strand the pool owner after a single
+	// lost response; adopt it and finish the pool release instead. No foreign
+	// writer clears these annotations -- a foreign lifecycle stamps its own
+	// owner -- so the cleared shape with intact data is this attempt's own
+	// committed release.
+	instancesReleased := instances.UID == f.instances.UID &&
+		maps.Equal(instances.Data, f.instances.Data) && instances.Data[f.address] == "" &&
+		instanceOwner == "" && instances.Annotations[lifecycleTeardown] == ""
+	// The teardown marker comparison mirrors the release confirmation below:
+	// a concurrent or later-stamped marker means the reservation's cleanliness
+	// was refuted after this snapshot, and clearing it would hand an unproven
+	// host to the next attempt.
+	if !instancesReleased {
+		if instances.UID != f.instances.UID || (instanceOwner != f.owner && instanceOwner != "") ||
+			!maps.Equal(instances.Data, f.instances.Data) || instances.Data[f.address] != "" ||
+			instances.Annotations[lifecycleTeardown] != f.instances.Annotations[lifecycleTeardown] {
+			return fmt.Errorf("instances ownership or registration changed during cleanup; refusing release")
+		}
 	}
 	// No registration outside the supplied pool addresses may survive the release:
 	// an untracked alias would hand the reservation to the next spec while WMCO
@@ -1197,7 +1394,7 @@ func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
 		}
 	}
 	updatedInstances := instances
-	if instanceOwner == f.owner {
+	if !instancesReleased && instanceOwner == f.owner {
 		releasedInstances := instances.DeepCopy()
 		delete(releasedInstances.Annotations, lifecycleOwner)
 		delete(releasedInstances.Annotations, lifecycleTeardown)

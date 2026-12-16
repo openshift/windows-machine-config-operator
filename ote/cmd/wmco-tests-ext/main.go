@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/openshift-eng/openshift-tests-extension/pkg/cmd"
 	e "github.com/openshift-eng/openshift-tests-extension/pkg/extension"
@@ -110,6 +111,13 @@ func main() {
 }
 
 func registerSuites(ext *e.Extension) {
+	// The byoh-pool specs perform several full WMCO bootstraps and deconfigurations
+	// on one reserved host. The DNS cases can legitimately run past 45 minutes when
+	// the same-job handoff pays a temporary pool-address bootstrap ahead of their
+	// own two bootstraps, so the suite declares its own per-test budget instead of
+	// inheriting the harness default: origin honors this timeout for every spec it
+	// selects from the suite.
+	byohPoolTestTimeout := 70 * time.Minute
 	suites := []e.Suite{
 		{
 			Name:    "windows-machine-config-operator/conformance/parallel",
@@ -152,8 +160,9 @@ func registerSuites(ext *e.Extension) {
 			Qualifiers: []string{`name.contains("Smokerun") && !name.contains("ChkUpgrade") && !name.contains("ConnectedOnly") && !name.contains("[Disruptive]") && !name.contains("[Serial]")`},
 		},
 		{
-			Name:       "windows-machine-config-operator/byoh-pool",
-			Qualifiers: []string{`name.contains("[BYOHPool]")`},
+			Name:        "windows-machine-config-operator/byoh-pool",
+			Qualifiers:  []string{`name.contains("[BYOHPool]")`},
+			TestTimeout: &byohPoolTestTimeout,
 		},
 		{
 			Name:       "windows-machine-config-operator/smokerun",

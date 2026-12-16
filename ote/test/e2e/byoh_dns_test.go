@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,14 @@ func TestRegistrationAddressType(t *testing.T) {
 		{key: "two words", errMsg: "not a valid DNS name"},
 		{key: "", errMsg: "not a valid DNS name"},
 		{key: "bad;name", errMsg: "not a valid DNS name"},
+		// The DNS branch uses the RFC 1123 allow-list, not the SSH relay pattern:
+		// port, zone and underscore forms are SSH endpoints, never ConfigMap keys.
+		{key: "host3.example.test:22", errMsg: "not a valid DNS name"},
+		{key: "host3%eth0", errMsg: "not a valid DNS name"},
+		{key: "host_3.example.test", errMsg: "not a valid DNS name"},
+		{key: "-leading-hyphen.example.test", errMsg: "not a valid DNS name"},
+		{key: "trailing-hyphen.example.test-", errMsg: "not a valid DNS name"},
+		{key: "host3..example.test", errMsg: "not a valid DNS name"},
 	} {
 		got, err := registrationAddressType(tc.key)
 		if tc.errMsg != "" {
@@ -1168,4 +1177,507 @@ func TestLifecycleDeconfiguredCommandFailsOnHNSEnumerationError(t *testing.T) {
 	require.Contains(t, lifecycleDeconfiguredCommand, "-ErrorVariable +ev")
 	require.Contains(t, lifecycleDeconfiguredCommand, "BYOH_HNS_ERROR")
 	require.Contains(t, lifecycleDeconfiguredCommand, "if($nets.Count -eq 0 -and $ev.Count -gt 0)")
+}
+
+func TestAliasThatIsAPoolKeyIsRejected(t *testing.T) {
+	t.Parallel()
+	f, client, _ := dnsLifecycleFixture(t)
+	ctx := context.Background()
+	mirrorDeconfiguredHandoff(t, f, client)
+
+	// A DNS alias equal to a reusable host's registration key must never be
+	// written: it would overwrite another pool host's registration and read back
+	// as confirmed.
+	err := f.setRegistrationKey(ctx, "192.0.2.2", true)
+	require.ErrorContains(t, err, "another pool host's registration key")
+	current, getErr := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.Equal(t, "username=Administrator", current.Data["192.0.2.2"], "the reusable registration must be untouched")
+}
+
+func TestWaitForNoHostNodeUsesOneSnapshotPerPoll(t *testing.T) {
+	t.Parallel()
+	f, client, dns := dnsLifecycleFixture(t)
+	ctx := context.Background()
+	mirrorDeconfiguredHandoff(t, f, client)
+	f.registrationAliases = []string{dns}
+
+	lists := 0
+	client.PrependReactor("list", "nodes", func(ktesting.Action) (bool, runtime.Object, error) {
+		lists++
+		return false, nil, nil
+	})
+	f.mutated = true
+	require.NoError(t, f.cleanup(ctx))
+	// The teardown wait proves absence from single Node-list snapshots: one list
+	// per poll iteration, both address views evaluated against it. The completing
+	// iteration is the first, so exactly one list must have served both views.
+	require.Equal(t, 1, lists, "both address views must be evaluated against one Node-list snapshot")
+}
+
+func TestSilentWithdrawalReconcilesPendingPoolInsertion(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+	f.claimed = true
+
+	// The temporary pool-address bootstrap committed but its readback expired:
+	// the live ConfigMap carries this attempt's write while the last confirmed
+	// cache predates it -- the cache must lack the key the live state has.
+	require.NoError(t, client.CoreV1().Nodes().Delete(ctx, f.node.Name, metav1.DeleteOptions{}))
+	f.node = nil
+	tampered := f.instances.DeepCopy()
+	tampered.Data[f.address] = "username=" + f.username
+	tampered.Annotations[lifecycleOwner] = f.owner
+	_, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, tampered, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	delete(f.instances.Data, f.address)
+	require.NotContains(t, f.instances.Data, f.address)
+
+	f.mutated = true
+	require.False(t, f.hostConfiguredProven)
+	require.NoError(t, f.cleanup(ctx), "the tolerant cleanup must reconcile the pending pool insertion and withdraw it")
+	current, getErr := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.Empty(t, current.Data[f.address], "the reconciled insertion must be withdrawn")
+
+	// A foreign delta is still refused: nothing is adopted that this attempt did
+	// not write.
+	f2, client2 := lifecycleFixture(t)
+	foreign := f2.instances.DeepCopy()
+	foreign.Data[f2.address] = "username=meddler"
+	foreign.Annotations[lifecycleOwner] = f2.owner
+	_, err = client2.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, foreign, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	delete(f2.instances.Data, f2.address)
+	require.NotContains(t, f2.instances.Data, f2.address)
+	err = f2.withdrawRegistrationSilent(ctx, f2.address)
+	require.ErrorContains(t, err, "changed beyond this attempt's pending insertion")
+
+	// On a proof-gated lifecycle the pool-address insertion stamps this attempt's
+	// teardown marker: the reconcile accepts the write carrying exactly that
+	// marker, and refuses a missing or foreign marker -- neither is this
+	// attempt's write.
+	for _, tc := range []struct {
+		name   string
+		marker string
+		want   string
+	}{{
+		name:   "expected marker reconciles",
+		marker: "run:attempt",
+		want:   "",
+	}, {
+		name:   "missing marker is refused",
+		marker: "",
+		want:   "changed beyond this attempt's pending insertion",
+	}, {
+		name:   "foreign marker is refused",
+		marker: "otherjob:attempt",
+		want:   "changed beyond this attempt's pending insertion",
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f3, client3 := lifecycleFixture(t)
+			f3.deconfiguredProof = func(context.Context) error { return nil }
+			require.NoError(t, client3.CoreV1().Nodes().Delete(ctx, f3.node.Name, metav1.DeleteOptions{}))
+			f3.node = nil
+			pending := f3.instances.DeepCopy()
+			pending.Data[f3.address] = "username=" + f3.username
+			pending.Annotations[lifecycleOwner] = f3.owner
+			if tc.marker != "" {
+				pending.Annotations[lifecycleTeardown] = tc.marker
+			}
+			_, err := client3.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, pending, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			delete(f3.instances.Data, f3.address)
+			require.NotContains(t, f3.instances.Data, f3.address)
+			err = f3.withdrawRegistrationSilent(context.Background(), f3.address)
+			if tc.want == "" {
+				require.NoError(t, err, "the exact intended write must reconcile and withdraw")
+				current, getErr := client3.CoreV1().ConfigMaps(wmcoNamespace).Get(context.Background(), suppliedInstances, metav1.GetOptions{})
+				require.NoError(t, getErr)
+				require.Empty(t, current.Data[f3.address])
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestWaitForNoHostNodeMatchesDNSPoolAddressView(t *testing.T) {
+	t.Parallel()
+	// A DNS-typed reservation publishes its pool address as InternalDNS, never as
+	// an InternalIP: a hard-coded IP view for the pool address would declare the
+	// host Node-free while the Node still exists.
+	f, client := lifecycleFixtureWithAddressType(t, "dns")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	err := f.waitForNoHostNode(ctx, "alias3.example.test")
+	require.Error(t, err, "a Node publishing the DNS-typed pool address must keep the wait running")
+	require.Contains(t, err.Error(), "was confirmed absent")
+
+	current, getErr := client.CoreV1().Nodes().Get(context.Background(), f.node.Name, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.NotEmpty(t, current.Name, "the Node must still exist")
+}
+
+func TestAliasWithdrawalResolvesNodeThroughPoolView(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	f.noWorkloadsPollInterval = 5 * time.Millisecond
+	f.noWorkloadsPollTimeout = 100 * time.Millisecond
+	ctx := context.Background()
+	alias := "alias3.example.test"
+
+	// A confirmed alias registration: cache and live agree.
+	confirmed := f.instances.DeepCopy()
+	confirmed.Data[alias] = "username=" + f.username
+	confirmed.Annotations[lifecycleOwner] = f.owner
+	updated, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, confirmed, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.instances = updated
+
+	// The Node publishes only its pool InternalIP, never the alias, and the
+	// attempt tracked no Node identity: only the pool-address view can expose
+	// the bound workload to the guard.
+	f.node = nil
+	bound := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bound", Namespace: "test"}, Spec: corev1.PodSpec{NodeName: "supplied-node"}}
+	require.NoError(t, client.Tracker().Add(bound))
+
+	err = f.setRegistrationKey(ctx, alias, false)
+	require.ErrorContains(t, err, "selected host has active workload test/bound")
+}
+
+func TestCommittedWithdrawalIsReconciledWhenReadbackExpired(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// The pool-address withdrawal of the initial registration committed while its
+	// readback expired: the live state lacks the key and carries the owner stamp
+	// the write always makes, while the cache predates the write entirely --
+	// exactly the state the resume must adopt instead of refusing forever.
+	require.NoError(t, client.CoreV1().Nodes().Delete(ctx, f.node.Name, metav1.DeleteOptions{}))
+	f.node = nil
+	committed := f.instances.DeepCopy()
+	delete(committed.Data, f.address)
+	committed.Annotations[lifecycleOwner] = f.owner
+	_, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, committed, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, f.withdrawRegistrationSilent(ctx, f.address), "this attempt's committed withdrawal must be reconciled, not refused")
+	require.NotContains(t, f.instances.Data, f.address, "the reconciled live state must be adopted into the cache")
+	require.Equal(t, f.owner, f.instances.Annotations[lifecycleOwner])
+
+	// A proof-gated lifecycle's withdrawal also stamps the teardown marker: the
+	// reconcile accepts that write, and refuses a missing or foreign marker --
+	// neither is this attempt's write.
+	for _, tc := range []struct {
+		name   string
+		marker string
+		want   string
+	}{{
+		name:   "expected marker reconciles",
+		marker: "run:attempt",
+		want:   "",
+	}, {
+		name:   "foreign marker is refused",
+		marker: "other:attempt",
+		want:   "refusing the live state",
+	}, {
+		name:   "missing marker is refused",
+		marker: "",
+		want:   "refusing the live state",
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, client := lifecycleFixture(t)
+			// The cache carries this attempt's confirmed proof-gated write: the
+			// owner and teardown stamps a proof-gated lifecycle's writes carry.
+			confirmed := f.instances.DeepCopy()
+			confirmed.Annotations[lifecycleOwner] = f.owner
+			confirmed.Annotations[lifecycleTeardown] = f.owner
+			updated, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, confirmed, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			f.instances = updated
+			require.NoError(t, client.CoreV1().Nodes().Delete(ctx, f.node.Name, metav1.DeleteOptions{}))
+			f.node = nil
+
+			committed := updated.DeepCopy()
+			delete(committed.Data, f.address)
+			if tc.marker == "" {
+				delete(committed.Annotations, lifecycleTeardown)
+			} else {
+				committed.Annotations[lifecycleTeardown] = tc.marker
+			}
+			_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, committed, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			f.deconfiguredProof = func(context.Context) error { return nil }
+			err = f.withdrawRegistrationSilent(ctx, f.address)
+			if tc.want == "" {
+				require.NoError(t, err)
+				require.NotContains(t, f.instances.Data, f.address)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnmutatedReleaseRunsWiredProof(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+	f.claimed = true
+	mirrorDeconfiguredHandoff(t, f, client)
+	f.hostTeardownProven = true
+
+	// The handoff host's cleanliness is unproven until the wired proof runs: a
+	// passing proof releases the claim.
+	proofs := 0
+	f.deconfiguredProof = func(context.Context) error {
+		proofs++
+		return nil
+	}
+	require.NoError(t, f.releaseUnmutatedClaim(ctx))
+	require.Equal(t, 1, proofs, "the unmutated release must run the wired proof exactly once")
+	livePool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, livePool.Annotations[lifecycleOwner], "the proven-clean unmutated claim must release")
+
+	// A failing proof retains the reservation under a teardown marker instead of
+	// releasing an unproven host.
+	f2, client2 := lifecycleFixture(t)
+	f2.claimed = true
+	mirrorDeconfiguredHandoff(t, f2, client2)
+	f2.hostTeardownProven = true
+	f2.deconfiguredProof = func(context.Context) error { return errors.New("containerd directory still present") }
+	err = f2.releaseUnmutatedClaim(ctx)
+	require.ErrorContains(t, err, "deconfiguration proof failed")
+	livePool2, getErr := client2.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.Equal(t, f2.owner, livePool2.Annotations[lifecycleOwner], "the unproven unmutated claim must stay")
+	require.Equal(t, f2.owner, livePool2.Annotations[lifecycleTeardown], "the refusal must be persisted for later constructors")
+}
+
+func TestReleaseRefusesForeignTeardownMarker(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// A teardown marker stamped on the live pool ConfigMap after this attempt's
+	// last confirmed state is foreign drift: the release must refuse instead of
+	// clearing it.
+	marked := f.pool.DeepCopy()
+	marked.Annotations[lifecycleTeardown] = "other:attempt"
+	_, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, marked, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	err = f.releaseOwnership(ctx)
+	require.ErrorContains(t, err, "pool ownership or allocation changed during cleanup; refusing release")
+
+	// The same guard protects the instances ConfigMap.
+	f2, client2 := lifecycleFixture(t)
+	mirrorDeconfiguredHandoff(t, f2, client2)
+	markedInstances := f2.instances.DeepCopy()
+	markedInstances.Annotations[lifecycleTeardown] = "other:attempt"
+	_, err = client2.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, markedInstances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	err = f2.releaseOwnership(ctx)
+	require.ErrorContains(t, err, "instances ownership or registration changed during cleanup; refusing release")
+}
+
+func TestOverlayConfiguredCommandFallbackRequiresBothNetworks(t *testing.T) {
+	t.Parallel()
+	// The adapter fallback runs only where the HNS cmdlet is unavailable; it must
+	// still prove both overlay networks distinctly -- a single non-NAT adapter
+	// is not evidence that Base and main overlays both exist.
+	require.Contains(t, lifecycleOverlayConfiguredCommand, "BYOH_BASE_OVERLAY_ADAPTER_MISSING")
+	require.Contains(t, lifecycleOverlayConfiguredCommand, "BYOH_OVERLAY_ADAPTER_MISSING")
+	// The main-overlay match must not be satisfied by the Base adapter's name.
+	require.Contains(t, lifecycleOverlayConfiguredCommand, "-notlike '*Base*'")
+	// The HNS branch keeps its exact two-network check.
+	require.Contains(t, lifecycleOverlayConfiguredCommand, "'BaseOVNKubernetesHybridOverlayNetwork'")
+	require.Contains(t, lifecycleOverlayConfiguredCommand, "'OVNKubernetesHybridOverlayNetwork'")
+}
+
+func TestWorkloadPageCurlArgsAreBounded(t *testing.T) {
+	t.Parallel()
+	// A blackholed pod IP must cost one bounded probe, not an unbounded hang
+	// that outlives the poll budget and the spec deadline.
+	args := workloadPageCurlArgs("192.0.2.50")
+	require.Contains(t, args, "--connect-timeout")
+	require.Contains(t, args, "--max-time")
+	require.Contains(t, args, "192.0.2.50:80")
+}
+
+func TestSetRegistrationKeyRefusesForeignTeardownMarker(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// Another writer stamped a teardown marker after this attempt's last
+	// confirmed state: the write must refuse instead of overwriting it.
+	tampered := f.instances.DeepCopy()
+	tampered.Annotations[lifecycleTeardown] = "other:attempt"
+	_, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, tampered, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	err = f.setRegistrationKey(ctx, f.address, false)
+	require.ErrorContains(t, err, "registration set or ownership changed; refusing update")
+}
+
+func TestWaitForNoHostNodeRefusesBoundWorkloadWhileNodeExists(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	f.noWorkloadsPollInterval = 5 * time.Millisecond
+	f.noWorkloadsPollTimeout = 50 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// The Node of the host still exists AND a workload is bound to it: the
+	// guard must refuse the withdrawal path instead of certifying absence from
+	// a Node list taken before the guard ran.
+	bound := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bound", Namespace: "test"}, Spec: corev1.PodSpec{NodeName: f.node.Name}}
+	require.NoError(t, client.Tracker().Add(bound))
+
+	err := f.waitForNoHostNode(ctx, f.address)
+	require.ErrorContains(t, err, "selected host has active workload test/bound")
+}
+
+func TestCleanupRequiresConfiguredProbeForReceivedHost(t *testing.T) {
+	jobID := "11111111-2222-4333-8444-555555555555"
+	t.Setenv("JOB_SPEC", `{"prowjobid":"`+jobID+`"}`)
+	_, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// A previous attempt of this job leaves the host registered with a live
+	// Node: this attempt adopts it configured without ever registering it.
+	pool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, err)
+	instances, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	previous := jobID + ":earlier-attempt"
+	pool.Annotations[lifecycleOwner] = previous
+	instances.Annotations[lifecycleOwner] = previous
+	address := "192.0.2.3"
+	pool.Data[address] = strings.Replace(pool.Data[address], "status: available", "status: allocated", 1)
+	pool.Data[address] = strings.Replace(pool.Data[address], "test-id: ", "test-id: "+previous, 1)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, pool, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	f, err := newSuppliedBYOHLifecycle(ctx, client.CoreV1())
+	require.NoError(t, err)
+	require.True(t, f.hostConfiguredReceived, "a host adopted with a Ready Node over its registration is received configured")
+
+	// The spec fails before any registration of its own (the 44099 shape), and
+	// the configured-state probe is unreachable: the cleanup must refuse
+	// through the probe, not silently withdraw the received registration.
+	f.checkHost = func(context.Context, string) (string, error) {
+		return "", errors.New("configured-state probe unreachable")
+	}
+	f.mutated = true
+	err = f.cleanup(ctx)
+	require.ErrorContains(t, err, "host configured-state check failed")
+	current, getErr := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.NotEmpty(t, current.Data[f.address], "the received registration must survive the refused cleanup")
+}
+
+func TestReceivedConfiguredIsSpentAfterDeconfigure(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+	f.hostConfiguredReceived = true
+
+	// The attempt deconfigures the host itself: the received-configured state
+	// is spent, so a later failed bootstrap of the same attempt still reaches
+	// the probe-tolerant withdrawal instead of getting stranded behind the
+	// configured-host prerequisite.
+	require.NoError(t, client.CoreV1().Nodes().Delete(ctx, f.node.Name, metav1.DeleteOptions{}))
+	require.NoError(t, f.prepareForRegistration(ctx))
+	require.False(t, f.hostConfiguredReceived, "a successful deconfigure must spend the received-configured state")
+
+	// With no configured proof and no received state, the cleanup takes the
+	// probe-tolerant path and finishes.
+	f.mutated = true
+	require.NoError(t, f.cleanup(ctx))
+	current, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, current.Data[f.address])
+}
+
+func TestReleaseResumesAfterCommittedInstancesRelease(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// The instances release committed while its response was lost: the live
+	// ConfigMap is in the released shape (owner and teardown cleared) while the
+	// cached snapshot still carries them, and the pool release never ran. The
+	// retry must adopt its own committed release and finish the pool release.
+	mirrorDeconfiguredHandoff(t, f, client)
+	stamped := f.instances.DeepCopy()
+	stamped.Annotations[lifecycleOwner] = f.owner
+	stamped.Annotations[lifecycleTeardown] = f.owner
+	updated, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, stamped, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.instances = updated
+	f.claimed = true
+	released := updated.DeepCopy()
+	delete(released.Annotations, lifecycleOwner)
+	delete(released.Annotations, lifecycleTeardown)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, released, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, f.releaseOwnership(ctx))
+	livePool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, livePool.Annotations[lifecycleOwner], "the pool release must finish after the adopted instances release")
+	require.False(t, f.claimed)
+}
+
+func TestConstructorRollsBackPoolClaimOnTransferFailure(t *testing.T) {
+	jobID := "11111111-2222-4333-8444-555555555555"
+	t.Setenv("JOB_SPEC", `{"prowjobid":"`+jobID+`"}`)
+	_, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// A previous attempt of this job owns both ConfigMaps while the host is
+	// still registered: the constructor claims the pool first, so the later
+	// instances ownership transfer failing must not strand the claim.
+	pool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, err)
+	instances, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	address := "192.0.2.3"
+	previous := jobID + ":earlier-attempt"
+	pool.Annotations[lifecycleOwner] = previous
+	instances.Annotations[lifecycleOwner] = previous
+	pool.Data[address] = strings.Replace(pool.Data[address], "status: available", "status: allocated", 1)
+	pool.Data[address] = strings.Replace(pool.Data[address], "test-id: ", "test-id: "+previous, 1)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, pool, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	// Every update of the instances ConfigMap fails from here: the ownership
+	// transfer cannot complete, so no lifecycle is returned and the pool claim
+	// must roll itself back to the pre-claim shape.
+	client.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap).Name == suppliedInstances {
+			return true, nil, errors.New("instances update lost")
+		}
+		return false, nil, nil
+	})
+
+	f, err := newSuppliedBYOHLifecycle(ctx, client.CoreV1())
+	require.Error(t, err)
+	require.Nil(t, f, "no lifecycle may escape a failed constructor")
+
+	livePool, getErr := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.Equal(t, previous, livePool.Annotations[lifecycleOwner], "the pool claim must roll back to the previous owner")
+	require.Contains(t, livePool.Data[address], "test-id: "+previous, "the allocation record must be restored")
 }
