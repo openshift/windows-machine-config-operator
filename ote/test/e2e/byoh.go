@@ -195,6 +195,124 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.By("Release the reservation")
 			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
 		})
+
+	// OCP-42496 registers the reserved host through a DNS alias of its pool address
+	// instead of the address itself, proves the DNS registration converged on the
+	// same physical host, and serves a workload on it before deconfiguring. The
+	// spec deadline equals the suite's 70-minute per-test budget: the worst case
+	// -- a temporary pool-address bootstrap plus two full DNS registration and
+	// withdrawal cycles, each with a 20-minute convergence wait -- cannot fit
+	// under a tighter spec-level cap, and Ginkgo applies the earlier of the two
+	// deadlines, so a smaller SpecTimeout would silently re-tighten the budget
+	// the suite already declares.
+	g.It("Author:rrasouli-OCP-42496 BYOH host is configurable through a DNS registration [BYOHPool][Serial][Disruptive]",
+		g.SpecTimeout(70*time.Minute), g.FlakeAttempts(1), func(ctx g.SpecContext) {
+			if !byohLifecycleOptIn(os.Getenv("TEST_SUITE")) {
+				g.Skip("requires the dedicated provisioner-supplied BYOH job")
+			}
+			lifecycle, err := newSuppliedBYOHLifecycle(ctx, oc.AdminKubeClient().CoreV1())
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to initialize supplied BYOH lifecycle")
+			e2e.Logf("BYOH DNS: test attempt started for host %s", lifecycle.address)
+			// The deferred cleanup is registered before anything else can fail on
+			// the fresh claim: even an attempt that cannot derive the alias unwinds
+			// through the standard machinery instead of stranding the reservation.
+			g.DeferCleanup(func() {
+				// Sized to cover the full deferred flow: the direct deconfiguration
+				// proof (up to 10 minutes) plus the withdrawal wait (up to 20
+				// minutes) -- this context is the only deadline on this path.
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
+				defer cancel()
+				if !lifecycle.mutated {
+					// An unmutated claim is not a no-op: a host received in the
+					// released handoff shape is released back, any other received
+					// shape stays claimed for the next same-job attempt, and the
+					// choice is logged rather than skipped.
+					err := lifecycle.releaseUnmutatedClaim(cleanupCtx)
+					e2e.Logf("BYOH DNS: deferred unmutated-claim handling finished for host %s: %v", lifecycle.address, err)
+					o.Expect(err).To(o.Succeed(), "unmutated claim handling failed")
+					return
+				}
+				err := lifecycle.cleanup(cleanupCtx)
+				e2e.Logf("BYOH DNS: deferred cleanup finished for host %s: %v", lifecycle.address, err)
+				o.Expect(err).To(o.Succeed(), "selected host remains reserved for Terraform teardown on failure")
+			})
+			// The case's direct deconfiguration proof gates the ownership release in
+			// the deferred path exactly as it does in the spec body.
+			lifecycle.deconfiguredProof = func(ctx context.Context) error { return waitBYOHDeconfigured(ctx, lifecycle) }
+
+			g.By("Derive the trusted DNS alias of the reserved host")
+			dnsName, err := lifecycle.ensureHostDNSName(ctx)
+			o.Expect(err).NotTo(o.HaveOccurred(), "the reserved host yielded no usable DNS alias")
+			o.Expect(lifecycle.persistDNSAlias(ctx, dnsName)).To(o.Succeed(), "failed to record the DNS alias for later attempts")
+			o.Expect(dnsName).NotTo(o.Equal(lifecycle.address), "the DNS registration must differ from the pool address")
+
+			g.By("Withdraw the pool-address registration")
+			o.Expect(lifecycle.prepareForRegistration(ctx)).To(o.Succeed(), "failed to deconfigure the pool-address registration")
+
+			g.By("Register the host by its DNS name")
+			o.Expect(lifecycle.registerKey(ctx, dnsName)).To(o.Succeed(), "failed to register the host by its DNS name")
+			o.Expect(lifecycle.waitForDNSIdentity(ctx, dnsName)).To(o.Succeed(), "the DNS registration did not converge on the reserved host")
+			dnsUID := lifecycle.node.UID
+
+			g.By("Verify the hybrid overlay networks on the DNS-registered host")
+			o.Expect(waitBYOHOverlayConfigured(ctx, lifecycle)).To(o.Succeed(), "the hybrid overlay networks were not configured through the DNS registration")
+
+			g.By("Run a Windows workload on the DNS-registered worker")
+			namespace := "winc-42496"
+			deploymentName := "win-webserver"
+			defer deleteProject(oc, namespace)
+			createProject(oc, namespace)
+			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
+				Name:         deploymentName,
+				Namespace:    namespace,
+				Image:        windowsDebugImage,
+				Replicas:     1,
+				NodeSelector: "kubernetes.io/hostname: " + lifecycle.node.Name,
+			})
+			o.Expect(createResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
+			o.Expect(waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)).To(o.Succeed(), "the Windows workload did not become ready")
+			pods, err := oc.AdminKubeClient().CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + deploymentName})
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to list the Windows workload pods")
+			placed, podIP := false, ""
+			for i := range pods.Items {
+				if pods.Items[i].Spec.NodeName == lifecycle.node.Name {
+					placed, podIP = true, pods.Items[i].Status.PodIP
+				}
+			}
+			o.Expect(placed).To(o.BeTrue(), "the Windows workload is not running on the DNS-registered Node %s", lifecycle.node.Name)
+			o.Expect(podIP).NotTo(o.BeEmpty(), "the Windows workload pod has no IP")
+			// The page is polled until the listener serves it: readiness alone does
+			// not prove the HTTP listener is up.
+			page, err := waitForWorkloadPage(oc, podIP)
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to reach the Windows workload through the cluster network")
+			o.Expect(page).To(o.ContainSubstring("Windows Container Web Server"), "the Windows workload did not serve its page")
+
+			g.By("Remove the workload and deconfigure the DNS registration")
+			deleteProject(oc, namespace)
+			o.Expect(lifecycle.deconfigureKey(ctx, dnsName)).To(o.Succeed(), "failed to deconfigure the DNS registration")
+			lifecycle.cleanupDeconfigured = true
+			if err := waitBYOHDeconfigured(ctx, lifecycle); err != nil {
+				// Reservation release is gated on proven cleanup: an unproven-clean
+				// host must stay allocated for Terraform teardown instead.
+				lifecycle.retainReservation = true
+				o.Expect(err).NotTo(o.HaveOccurred(), "host cleanup was not proven after the DNS deconfiguration")
+			}
+
+			g.By("Re-register the host by DNS and verify a fresh Node UID")
+			o.Expect(lifecycle.registerKey(ctx, dnsName)).To(o.Succeed(), "failed to re-register the host by DNS")
+			o.Expect(lifecycle.waitForDNSIdentity(ctx, dnsName)).To(o.Succeed(), "the DNS re-registration did not converge on the reserved host")
+			o.Expect(lifecycle.node.UID).NotTo(o.Equal(dnsUID), "the DNS re-registration reused the previous Node UID")
+			o.Expect(lifecycle.node.UID).NotTo(o.Equal(lifecycle.initialUID), "the DNS re-registration reused the initial Node UID")
+
+			g.By("Withdraw the DNS registration and release the reservation")
+			o.Expect(lifecycle.deconfigureKey(ctx, dnsName)).To(o.Succeed(), "failed to withdraw the DNS re-registration")
+			lifecycle.cleanupDeconfigured = true
+			if err := waitBYOHDeconfigured(ctx, lifecycle); err != nil {
+				lifecycle.retainReservation = true
+				o.Expect(err).NotTo(o.HaveOccurred(), "host cleanup was not proven after the DNS re-registration withdrawal")
+			}
+			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
+		})
 })
 
 func byohLifecycleOptIn(suite string) bool {
