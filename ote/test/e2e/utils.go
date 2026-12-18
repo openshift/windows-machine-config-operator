@@ -1423,6 +1423,25 @@ scheduling:
 `, name, buildID)
 }
 
+// workloadPodIP returns the pod IP of the workload running on the given node, failing
+// the spec when no pod of the deployment is placed there. The nodeSelector pins the
+// workload to the node, so a missing placement is a scheduling failure, not a race.
+func workloadPodIP(oc *exutil.CLI, ctx context.Context, namespace, deploymentName, nodeName string) string {
+	if err := waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute); err != nil {
+		o.Expect(err).NotTo(o.HaveOccurred(), "the Windows workload did not become ready")
+	}
+	pods, err := oc.AdminKubeClient().CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + deploymentName})
+	o.Expect(err).NotTo(o.HaveOccurred(), "failed to list the Windows workload pods")
+	podIP := ""
+	for i := range pods.Items {
+		if pods.Items[i].Spec.NodeName == nodeName {
+			podIP = pods.Items[i].Status.PodIP
+		}
+	}
+	o.Expect(podIP).NotTo(o.BeEmpty(), "the Windows workload pod is not running on Node %s", nodeName)
+	return podIP
+}
+
 // waitForDeploymentReady polls until all replicas of a Deployment are ready, or returns an error
 // on timeout, ImagePullBackOff, or CrashLoopBackOff. Logs diagnostic info on failure.
 func waitForDeploymentReady(oc *exutil.CLI, deploymentName, namespace string, timeout time.Duration) error {
