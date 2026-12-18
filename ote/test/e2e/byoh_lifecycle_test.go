@@ -258,12 +258,12 @@ func TestSuppliedBYOHRegistrationGuards(t *testing.T) {
 				return false, nil, nil
 			})
 			err = f.setRegistration(ctx, false)
-			success := mode == "success" || mode == "lost-response"
+			success := mode == "success" || mode == "lost-response" || mode == "lost-readback"
 			if (err == nil) != success {
 				t.Fatalf("%s: %v", mode, err)
 			}
 			wantWrites := 0
-			if success || mode == "conflict" || mode == "lost-readback" {
+			if success || mode == "conflict" {
 				wantWrites = 1
 			}
 			if writes != wantWrites {
@@ -275,7 +275,9 @@ func TestSuppliedBYOHRegistrationGuards(t *testing.T) {
 				t.Fatal("unrelated state changed")
 			}
 			if mode == "lost-readback" && !maps.Equal(f.instances.Data, actual.Data) {
-				t.Fatal("lost attempted snapshot needed by cleanup")
+				// The committed mutation must be confirmed by the readback retry and
+				// end up in the cache as the new confirmed state.
+				t.Fatal("retry-confirmed state must match the live configuration")
 			}
 		})
 	}
