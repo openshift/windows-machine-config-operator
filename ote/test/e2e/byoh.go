@@ -2,6 +2,7 @@ package winc
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	compat_otp "github.com/openshift/origin/test/extended/util/compat_otp"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
 )
 
@@ -310,6 +312,138 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			if err := waitBYOHDeconfigured(ctx, lifecycle); err != nil {
 				lifecycle.retainReservation = true
 				o.Expect(err).NotTo(o.HaveOccurred(), "host cleanup was not proven after the DNS re-registration withdrawal")
+			}
+			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
+		})
+
+	// OCP-42516 registers the reserved host under its DNS alias while the
+	// pool-address registration stays live. WMCO processes windows-instances keys
+	// in sorted order, so the host is bootstrapped twice and exactly one Ready
+	// worker remains, held by the lexicographically last key -- the DNS alias.
+	g.It("Author:rrasouli-OCP-42516 BYOH host registers with both IP and DNS [BYOHPool][Serial][Disruptive]",
+		g.SpecTimeout(55*time.Minute), g.FlakeAttempts(1), func(ctx g.SpecContext) {
+			if !byohLifecycleOptIn(os.Getenv("TEST_SUITE")) {
+				g.Skip("requires the dedicated provisioner-supplied BYOH job")
+			}
+			lifecycle, err := newSuppliedBYOHLifecycle(ctx, oc.AdminKubeClient().CoreV1())
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to initialize supplied BYOH lifecycle")
+			e2e.Logf("BYOH dual: test attempt started for host %s", lifecycle.address)
+			// The duplicate-registration semantics apply to every mutation and to
+			// the cleanup ordering from here on.
+			lifecycle.duplicateRegistration = true
+			lifecycle.deconfiguredProof = func(ctx context.Context) error { return waitBYOHDeconfigured(ctx, lifecycle) }
+			g.DeferCleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
+				defer cancel()
+				if !lifecycle.mutated {
+					// An unmutated claim is treated explicitly, like the DNS case.
+					err := lifecycle.releaseUnmutatedClaim(cleanupCtx)
+					e2e.Logf("BYOH dual: deferred unmutated-claim handling finished for host %s: %v", lifecycle.address, err)
+					o.Expect(err).To(o.Succeed(), "unmutated claim handling failed")
+					return
+				}
+				err := lifecycle.cleanup(cleanupCtx)
+				e2e.Logf("BYOH dual: deferred cleanup finished for host %s: %v", lifecycle.address, err)
+				o.Expect(err).To(o.Succeed(), "selected host remains reserved for Terraform teardown on failure")
+			})
+
+			g.By("Derive the trusted DNS alias of the reserved host")
+			dnsName, err := lifecycle.ensureHostDNSName(ctx)
+			o.Expect(err).NotTo(o.HaveOccurred(), "the reserved host yielded no usable DNS alias")
+			o.Expect(lifecycle.persistDNSAlias(ctx, dnsName)).To(o.Succeed(), "failed to record the DNS alias for later attempts")
+			o.Expect(dnsName).NotTo(o.Equal(lifecycle.address), "the DNS registration must differ from the pool address")
+
+			g.By("Register the host under both keys and wait out the duplicate churn")
+			registrations, err := lifecycle.registrationConfigMap(ctx)
+			o.Expect(err).NotTo(o.HaveOccurred())
+			if _, poolLive := registrations.Data[lifecycle.address]; !poolLive {
+				// A deconfigured same-job handoff arrives without the pool
+				// registration: re-establish it so the dual state is genuine --
+				// both keys must be live when the alias lands, or the sorted-key
+				// churn this case proves never happens.
+				o.Expect(lifecycle.registerKey(ctx, lifecycle.address)).To(o.Succeed(), "failed to re-establish the pool-address registration")
+				registrations, err = lifecycle.registrationConfigMap(ctx)
+				o.Expect(err).NotTo(o.HaveOccurred())
+			}
+			if _, dualLive := registrations.Data[dnsName]; dualLive {
+				// A previous attempt of this spec already converged the dual state:
+				// the churn happened before this attempt started.
+				e2e.Logf("BYOH dual: resuming the converged dual registration of host %s", lifecycle.address)
+				// registerKey is the only registration path that tracks the alias
+				// for the cleanup: the resumed state must track it explicitly or
+				// a later failure strands the DNS key on the host.
+				lifecycle.trackResumedAlias(dnsName)
+			} else {
+				o.Expect(lifecycle.registerKey(ctx, dnsName)).To(o.Succeed(), "the duplicate registration did not converge")
+			}
+			o.Expect(lifecycle.waitForDNSIdentity(ctx, dnsName)).To(o.Succeed(), "the dual registration did not converge on the reserved host")
+			registrations, err = lifecycle.registrationConfigMap(ctx)
+			o.Expect(err).NotTo(o.HaveOccurred())
+			o.Expect(registrations.Data[dnsName]).NotTo(o.BeEmpty(), "the DNS registration must stay live through the churn")
+			o.Expect(registrations.Data[lifecycle.address]).NotTo(o.BeEmpty(), "the pool-address registration must stay live through the churn")
+
+			g.By("Run a Windows workload on the single worker")
+			namespace := "winc-42516"
+			deploymentName := "win-webserver"
+			defer deleteProject(oc, namespace)
+			createProject(oc, namespace)
+			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
+				Name:         deploymentName,
+				Namespace:    namespace,
+				Image:        windowsDebugImage,
+				Replicas:     1,
+				NodeSelector: "kubernetes.io/hostname: " + lifecycle.node.Name,
+			})
+			o.Expect(createResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
+			o.Expect(waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)).To(o.Succeed(), "the Windows workload did not become ready")
+			pods, err := oc.AdminKubeClient().CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + deploymentName})
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to list the Windows workload pods")
+			placed, podIP := false, ""
+			for i := range pods.Items {
+				if pods.Items[i].Spec.NodeName == lifecycle.node.Name {
+					placed, podIP = true, pods.Items[i].Status.PodIP
+				}
+			}
+			o.Expect(placed).To(o.BeTrue(), "the Windows workload is not running on the dual-registered Node %s", lifecycle.node.Name)
+			o.Expect(podIP).NotTo(o.BeEmpty(), "the Windows workload pod has no IP")
+			// The page is polled until the listener serves it: readiness alone does
+			// not prove the HTTP listener is up.
+			page, err := waitForWorkloadPage(oc, podIP)
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to reach the Windows workload through the cluster network")
+			o.Expect(page).To(o.ContainSubstring("Windows Container Web Server"), "the Windows workload did not serve its page")
+
+			g.By("Remove the workload and withdraw the pool-address registration")
+			// The workload must be gone before any withdrawal: the registration
+			// writes run the workload guard, and the bound webserver pod would
+			// refuse them on the spec's own success path.
+			deleteProject(oc, namespace)
+			o.Expect(lifecycle.withdrawRegistrationSilent(ctx, lifecycle.address)).To(o.Succeed(), "failed to withdraw the pool-address registration")
+			// The Node must keep its identity across a bounded window, not a
+			// single read: WMCO reacts to the windows-instances change
+			// asynchronously, and one Get right after the write can still see
+			// the old Node before an erroneous removal ever lands. Any
+			// disappearance or replacement inside the window fails immediately.
+			survivalStart := time.Now()
+			err = wait.PollUntilContextTimeout(ctx, 5*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+				node, getErr := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, lifecycle.node.Name, metav1.GetOptions{})
+				if getErr != nil {
+					return false, fmt.Errorf("the DNS registration must hold the Node while the pool key is withdrawn: %w", getErr)
+				}
+				if node.UID != lifecycle.node.UID {
+					return false, fmt.Errorf("the surviving registration must keep the same Node: got UID %s, want %s", node.UID, lifecycle.node.UID)
+				}
+				return time.Since(survivalStart) >= 2*time.Minute, nil
+			})
+			o.Expect(err).NotTo(o.HaveOccurred(), "the Node did not survive the pool-key withdrawal for the bounded window")
+
+			g.By("Withdraw the DNS registration and release the reservation")
+			o.Expect(lifecycle.deconfigureKey(ctx, dnsName)).To(o.Succeed(), "failed to withdraw the DNS registration")
+			lifecycle.cleanupDeconfigured = true
+			if err := waitBYOHDeconfigured(ctx, lifecycle); err != nil {
+				// Reservation release is gated on proven cleanup: an unproven-clean
+				// host must stay allocated for Terraform teardown instead.
+				lifecycle.retainReservation = true
+				o.Expect(err).NotTo(o.HaveOccurred(), "host cleanup was not proven after the dual-registration withdrawal")
 			}
 			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
 		})
