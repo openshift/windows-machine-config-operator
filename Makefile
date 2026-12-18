@@ -8,7 +8,7 @@ WMCO_VERSION ?= 11.2.0
 # *_GIT_VERSION are the k8s versions. Any update to the build line could potentially require an update to the sed
 # command in generate_k8s_version_commit() in hack/update_submodules.sh
 KUBELET_GIT_VERSION=v1.37.2+90b87c7
-CONTAINERD_GIT_VERSION=v1.7.33-1-g3027a2d87
+CONTAINERD_GIT_VERSION=v2.4.3-1407-g53a23dbd0
 # CHANNELS define the bundle channels used in the bundle.
 # Add a new line here if you would like to change its default config. (E.g CHANNELS = "preview,fast,stable")
 # To re-generate a bundle for other specific channels without changing the standard setup, you can:
