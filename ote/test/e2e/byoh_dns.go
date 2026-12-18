@@ -40,7 +40,7 @@ foreach($n in $names){$svc=Get-Service -Name $n -ErrorAction SilentlyContinue;if
 if(Get-Command Get-HnsNetwork -ErrorAction SilentlyContinue){
   $ev=@();
   $nets=@(Get-HnsNetwork -ErrorAction SilentlyContinue -ErrorVariable +ev 2>$null);
-  if($nets.Count -eq 0 -and $ev.Count -gt 0){Write-Output 'BYOH_HNS_ERROR';exit 1};
+  if($ev.Count -gt 0){Write-Output 'BYOH_HNS_ERROR';exit 1};
   $bad=$nets | Where-Object {$_.Name -like '*OVNKubernetesHybridOverlay*'};
   if($bad){Write-Output 'BYOH_HNS_PRESENT';exit 1}
 }else{

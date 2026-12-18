@@ -1172,11 +1172,13 @@ func TestDeconfigureKeyRefusesForeignDelta(t *testing.T) {
 
 func TestLifecycleDeconfiguredCommandFailsOnHNSEnumerationError(t *testing.T) {
 	t.Parallel()
-	// An HNS enumeration error with no returned networks must fail the probe
-	// instead of passing as an absence proof.
+	// Any HNS enumeration error must fail the probe instead of passing as an
+	// absence proof: a partial result can omit a leftover OVN network, so the
+	// error may not be gated on the returned-network count.
 	require.Contains(t, lifecycleDeconfiguredCommand, "-ErrorVariable +ev")
 	require.Contains(t, lifecycleDeconfiguredCommand, "BYOH_HNS_ERROR")
-	require.Contains(t, lifecycleDeconfiguredCommand, "if($nets.Count -eq 0 -and $ev.Count -gt 0)")
+	require.Contains(t, lifecycleDeconfiguredCommand, "if($ev.Count -gt 0){Write-Output 'BYOH_HNS_ERROR';exit 1}")
+	require.NotContains(t, lifecycleDeconfiguredCommand, "$nets.Count -eq 0 -and $ev.Count -gt 0")
 }
 
 func TestAliasThatIsAPoolKeyIsRejected(t *testing.T) {
@@ -1209,10 +1211,12 @@ func TestWaitForNoHostNodeUsesOneSnapshotPerPoll(t *testing.T) {
 	})
 	f.mutated = true
 	require.NoError(t, f.cleanup(ctx))
-	// The teardown wait proves absence from single Node-list snapshots: one list
-	// per poll iteration, both address views evaluated against it. The completing
-	// iteration is the first, so exactly one list must have served both views.
-	require.Equal(t, 1, lists, "both address views must be evaluated against one Node-list snapshot")
+	// The teardown wait proves absence from a single Node-list snapshot per
+	// certification: both address views are evaluated against it. The
+	// address-aware workload guard takes one fresh Node list of its own per
+	// poll, so the completing iteration performs exactly two lists: one guard
+	// pass and the certification snapshot that served both views.
+	require.Equal(t, 2, lists, "both address views must be evaluated against one Node-list certification snapshot")
 }
 
 func TestSilentWithdrawalReconcilesPendingPoolInsertion(t *testing.T) {
@@ -1680,4 +1684,74 @@ func TestConstructorRollsBackPoolClaimOnTransferFailure(t *testing.T) {
 	require.NoError(t, getErr)
 	require.Equal(t, previous, livePool.Annotations[lifecycleOwner], "the pool claim must roll back to the previous owner")
 	require.Contains(t, livePool.Data[address], "test-id: "+previous, "the allocation record must be restored")
+}
+
+func TestDeconfiguredCommandFailsAnyHNSEnumerationError(t *testing.T) {
+	t.Parallel()
+	// Any HNS enumeration error must fail the deconfiguration probe: a partial
+	// result that omits a leftover OVN network may not certify a clean host.
+	require.Contains(t, lifecycleDeconfiguredCommand, "if($ev.Count -gt 0){Write-Output 'BYOH_HNS_ERROR';exit 1}")
+	require.NotContains(t, lifecycleDeconfiguredCommand, "$nets.Count -eq 0 -and $ev.Count -gt 0",
+		"the enumeration error must not be gated on the result count")
+}
+
+func TestWaitForNoHostNodeRefusesWorkloadOnAddressResolvedNode(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	f.noWorkloadsPollInterval = 5 * time.Millisecond
+	f.noWorkloadsPollTimeout = 50 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// No identity is tracked, but a Node publishes the host's pool address and
+	// a workload is bound to it: the address-aware guard must refuse instead of
+	// letting the absence scan certify a host that still runs a workload.
+	f.node = nil
+	bound := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bound", Namespace: "test"}, Spec: corev1.PodSpec{NodeName: "supplied-node"}}
+	require.NoError(t, client.Tracker().Add(bound))
+
+	err := f.waitForNoHostNode(ctx, f.address)
+	require.ErrorContains(t, err, "selected host has active workload test/bound")
+}
+
+func TestTolerantCleanupWaitsByNodeIdentity(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	// A failed bootstrap left a tracked Node identity that WMCO has not removed
+	// yet: the tolerant cleanup must wait by identity (reset), which names the
+	// Node and its UID in the failure, instead of the address scan that only
+	// proves absence through the address views.
+	require.False(t, f.hostConfiguredProven)
+	require.False(t, f.hostConfiguredReceived)
+	f.mutated = true
+	err := f.cleanup(ctx)
+	require.ErrorContains(t, err, "WMCO did not remove Node", "the identity-tracked wait must refuse while the Node object exists")
+
+	// The silent withdrawal ran before the wait: the registration is gone even
+	// though the release did not proceed.
+	current, getErr := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, getErr)
+	require.Empty(t, current.Data[f.address])
+}
+
+func TestReleaseRefusesForeignDNSAlias(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// A foreign change to the recorded DNS alias after this attempt's last
+	// confirmed snapshot must not survive the release: a later DNS attempt
+	// would register the wrong host.
+	mirrorDeconfiguredHandoff(t, f, client)
+	livePool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	require.NoError(t, err)
+	livePool.Annotations[lifecycleDNSAlias] = "foreign.example.test"
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, livePool, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	err = f.releaseOwnership(ctx)
+	require.ErrorContains(t, err, "pool ownership or allocation changed during cleanup; refusing release")
 }
