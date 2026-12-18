@@ -372,6 +372,14 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 				registrations, err = lifecycle.registrationConfigMap(ctx)
 				o.Expect(err).NotTo(o.HaveOccurred())
 			}
+			// The Node identity must survive the dual state untouched: capture the
+			// pre-alias baseline so convergence, the stability window and the
+			// survival window all compare against it. registerKey accepts a
+			// retained identity in duplicate mode but would also accept a
+			// replacement; the baseline makes a replacement during alias
+			// insertion fail the spec instead of silently re-baselining.
+			baselineNodeName, baselineNodeUID := lifecycle.node.Name, lifecycle.node.UID
+			o.Expect(baselineNodeUID).NotTo(o.BeEmpty(), "the host must be a converged Ready Node before the alias registration")
 			if _, dualLive := registrations.Data[dnsName]; dualLive {
 				// A previous attempt of this spec already converged the dual state
 				// before this attempt started.
@@ -382,6 +390,8 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 				lifecycle.trackResumedAlias(dnsName)
 			} else {
 				o.Expect(lifecycle.registerKey(ctx, dnsName)).To(o.Succeed(), "the duplicate registration did not converge")
+				o.Expect(lifecycle.node.Name).To(o.Equal(baselineNodeName), "the duplicate registration must not replace the selected Node")
+				o.Expect(lifecycle.node.UID).To(o.Equal(baselineNodeUID), "the duplicate registration must not replace the selected Node's identity")
 			}
 			o.Expect(lifecycle.waitForDNSIdentity(ctx, dnsName)).To(o.Succeed(), "the dual registration did not converge on the reserved host")
 			registrations, err = lifecycle.registrationConfigMap(ctx)
@@ -394,12 +404,12 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			// torn down and re-bootstrapped per key.
 			stabilityStart := time.Now()
 			err = wait.PollUntilContextTimeout(ctx, 5*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
-				node, getErr := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, lifecycle.node.Name, metav1.GetOptions{})
+				node, getErr := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, baselineNodeName, metav1.GetOptions{})
 				if getErr != nil {
 					return false, fmt.Errorf("the dual registration must keep the Node alive: %w", getErr)
 				}
-				if node.UID != lifecycle.node.UID {
-					return false, fmt.Errorf("the dual registration must keep the same Node: got UID %s, want %s", node.UID, lifecycle.node.UID)
+				if node.UID != baselineNodeUID {
+					return false, fmt.Errorf("the dual registration must keep the same Node: got UID %s, want %s", node.UID, baselineNodeUID)
 				}
 				if !suppliedNodeReady(node) {
 					return false, fmt.Errorf("the dual registration must keep the Node Ready: node %s is not Ready", node.Name)
@@ -451,12 +461,15 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			// disappearance or replacement inside the window fails immediately.
 			survivalStart := time.Now()
 			err = wait.PollUntilContextTimeout(ctx, 5*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
-				node, getErr := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, lifecycle.node.Name, metav1.GetOptions{})
+				node, getErr := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, baselineNodeName, metav1.GetOptions{})
 				if getErr != nil {
 					return false, fmt.Errorf("the DNS registration must hold the Node while the pool key is withdrawn: %w", getErr)
 				}
-				if node.UID != lifecycle.node.UID {
-					return false, fmt.Errorf("the surviving registration must keep the same Node: got UID %s, want %s", node.UID, lifecycle.node.UID)
+				if node.UID != baselineNodeUID {
+					return false, fmt.Errorf("the surviving registration must keep the same Node: got UID %s, want %s", node.UID, baselineNodeUID)
+				}
+				if !suppliedNodeReady(node) {
+					return false, fmt.Errorf("the DNS registration must keep the Node Ready while the pool key is withdrawn: node %s is not Ready", node.Name)
 				}
 				return time.Since(survivalStart) >= 2*time.Minute, nil
 			})
@@ -471,6 +484,97 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 				lifecycle.retainReservation = true
 				o.Expect(err).NotTo(o.HaveOccurred(), "host cleanup was not proven after the dual-registration withdrawal")
 			}
+			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
+		})
+
+	// OCP-91270 is the pool-lane successor to OCP-42484 (Configure Windows
+	// instance with IP). It corrupts the version annotation to trigger WMCO's
+	// reconciliation upgrade -- drain, reconfigure, uncordon -- and proves both
+	// the node contract WMCO reconciles and a running workload survive the
+	// cycle. The harmful `oc delete node` step from the legacy case is
+	// deliberately omitted. Registration uses the pool address: the upgrade
+	// machinery is registration-agnostic, and the DNS variants are owned by
+	// OCP-42496/42516, which keeps this spec to one registration cycle. The
+	// spec deadline equals the suite's 70-minute budget: the cycle carries a
+	// 15-minute reconfiguration wait and a 10-minute workload re-verification
+	// on top of the registration and cleanup waits.
+	g.It("Author:rrasouli-OCP-91270 BYOH host reconfiguration via version annotation [BYOHPool][Serial][Disruptive]",
+		g.SpecTimeout(70*time.Minute), g.FlakeAttempts(1), func(ctx g.SpecContext) {
+			if !byohLifecycleOptIn(os.Getenv("TEST_SUITE")) {
+				g.Skip("requires the dedicated provisioner-supplied BYOH job")
+			}
+			lifecycle, err := newSuppliedBYOHLifecycle(ctx, oc.AdminKubeClient().CoreV1())
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to initialize supplied BYOH lifecycle")
+			e2e.Logf("BYOH reconfigure: test attempt started for host %s", lifecycle.address)
+			g.DeferCleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
+				defer cancel()
+				if !lifecycle.mutated {
+					err := lifecycle.releaseUnmutatedClaim(cleanupCtx)
+					e2e.Logf("BYOH reconfigure: deferred unmutated-claim handling finished for host %s: %v", lifecycle.address, err)
+					o.Expect(err).To(o.Succeed(), "unmutated claim handling failed")
+					return
+				}
+				err := lifecycle.cleanup(cleanupCtx)
+				e2e.Logf("BYOH reconfigure: deferred cleanup finished for host %s: %v", lifecycle.address, err)
+				o.Expect(err).To(o.Succeed(), "selected host remains reserved for Terraform teardown on failure")
+			})
+
+			g.By("Register the reserved host by its pool address")
+			o.Expect(lifecycle.prepareForRegistration(ctx)).To(o.Succeed(), "failed to prepare the host for registration")
+			o.Expect(lifecycle.register(ctx)).To(o.Succeed(), "failed to register the host")
+			nodeUID := lifecycle.node.UID
+
+			g.By("Run a Windows workload on the host")
+			namespace := "winc-91270"
+			deploymentName := "win-webserver"
+			defer deleteProject(oc, namespace)
+			createProject(oc, namespace)
+			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
+				Name:         deploymentName,
+				Namespace:    namespace,
+				Image:        windowsDebugImage,
+				Replicas:     1,
+				NodeSelector: "kubernetes.io/hostname: " + lifecycle.node.Name,
+			})
+			o.Expect(createResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
+			podIP := workloadPodIP(oc, ctx, namespace, deploymentName, lifecycle.node.Name)
+			_, err = waitForWorkloadPage(oc, podIP)
+			o.Expect(err).NotTo(o.HaveOccurred(), "the Windows workload did not serve its page before the reconfiguration")
+
+			g.By("Trigger the reconciliation upgrade by corrupting the version annotation")
+			workloadNode, err := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, lifecycle.node.Name, metav1.GetOptions{})
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to read the Node")
+			workloadNode.Annotations[wmcoVersion] = "invalidVersion"
+			_, err = oc.AdminKubeClient().CoreV1().Nodes().Update(ctx, workloadNode, metav1.UpdateOptions{})
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to corrupt the version annotation")
+
+			g.By("Wait for WMCO to complete the drain, reconfigure and uncordon cycle")
+			waitWMCOReconfigurationComplete(oc, lifecycle.node.Name, 15*time.Minute)
+
+			g.By("Verify the node contract WMCO reconciled and that the workload survived")
+			reconfigured, err := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, lifecycle.node.Name, metav1.GetOptions{})
+			o.Expect(err).NotTo(o.HaveOccurred(), "failed to re-read the reconfigured Node")
+			o.Expect(reconfigured.UID).To(o.Equal(nodeUID), "the Node object must survive the upgrade cycle")
+			o.Expect(reconfigured.Labels).To(o.HaveKey(workerRoleLabel), "the worker role label did not survive the upgrade cycle")
+			o.Expect(reconfigured.Annotations).To(o.HaveKey("k8s.ovn.org/hybrid-overlay-node-subnet"),
+				"the hybrid overlay subnet annotation did not survive the upgrade cycle")
+			o.Expect(reconfigured.Annotations).To(o.HaveKey("k8s.ovn.org/hybrid-overlay-distributed-router-gateway-mac"),
+				"the hybrid overlay MAC annotation did not survive the upgrade cycle")
+			o.Expect(reconfigured.Annotations).To(o.HaveKey("windowsmachineconfig.openshift.io/pub-key-hash"),
+				"the public key hash annotation did not survive the upgrade cycle")
+			o.Expect(reconfigured.Annotations).To(o.HaveKey(usernameAnno),
+				"the username annotation did not survive the upgrade cycle")
+			o.Expect(reconfigured.Annotations[wmcoVersion]).To(o.Equal(reconfigured.Annotations[wmcoDesiredVersion]),
+				"the version annotations did not converge")
+			o.Expect(waitForDeploymentReady(oc, deploymentName, namespace, 10*time.Minute)).To(o.Succeed(),
+				"the Windows workload did not survive the upgrade cycle")
+			podIP = workloadPodIP(oc, ctx, namespace, deploymentName, lifecycle.node.Name)
+			_, err = waitForWorkloadPage(oc, podIP)
+			o.Expect(err).NotTo(o.HaveOccurred(), "the Windows workload did not serve its page after the upgrade cycle")
+
+			g.By("Release the reservation")
+			deleteProject(oc, namespace)
 			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
 		})
 })
