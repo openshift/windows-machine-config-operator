@@ -226,6 +226,12 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 
 	// author: rrasouli@redhat.com
 	g.It("Smokerun-Author:rrasouli-High-89616-Verify log rotation for kubelet, kube-proxy and csi-proxy services [Slow][Disruptive]", func() {
+		// Operator-support adjustment (why this is not migrated here): this
+		// branch's operator has no pkg/logconfig (the SERVICES_LOG_FILE_*
+		// machinery) and runs csi-proxy without kube-log-runner, so the
+		// log-rotation wiring this spec asserts does not exist on this branch.
+		// Tracked in WINC-1998.
+		g.Skip("release-4.22 operator lacks pkg/logconfig and kube-log-runner wrapping; see WINC-1998")
 		winNodeCount, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 			"nodes", "-l", windowsNodeLabel, "--no-headers").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
@@ -2547,6 +2553,11 @@ spec:
 	// The Origin runner reserves another 5m beyond Ginkgo for reporting and teardown.
 	g.It("Author:rrasouli-Medium-90117-[tls-adherence]-WMCO metrics endpoint uses default Intermediate TLS profile [Timeout:35m][Serial][Disruptive]",
 		g.SpecTimeout(30*time.Minute), func(ctx g.SpecContext) {
+			// Operator-support adjustment (why this is not migrated here): the
+			// cluster TLS profile enforcement this spec verifies (master commit
+			// ef39ffe97, gated on the TLS adherence policy) is not part of this
+			// branch's operator. Tracked in WINC-1998.
+			g.Skip("release-4.22 operator does not enforce the cluster TLS profile; see WINC-1998")
 
 			g.By("Save original apiserver TLS configuration")
 			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
@@ -2594,6 +2605,11 @@ spec:
 	// 22m restoration = 48m. Ginkgo has 12m command overhead; the runner has another 5m.
 	g.It("Author:rrasouli-Critical-90118-[tls-adherence]-WMCO pod restarts when APIServer TLS security profile changes [Timeout:65m][Serial][Disruptive]",
 		g.SpecTimeout(60*time.Minute), func(ctx g.SpecContext) {
+			// Operator-support adjustment (why this is not migrated here): the
+			// cluster TLS profile enforcement this spec verifies (master commit
+			// ef39ffe97, gated on the TLS adherence policy) is not part of this
+			// branch's operator. Tracked in WINC-1998.
+			g.Skip("release-4.22 operator does not enforce the cluster TLS profile; see WINC-1998")
 
 			g.By("Save original apiserver TLS configuration")
 			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
@@ -2643,6 +2659,11 @@ spec:
 	// Ginkgo has 9m command overhead; the runner has another 5m.
 	g.It("Author:rrasouli-Longduration-Critical-90119-[tls-adherence]-WMCO metrics endpoint enforces updated TLS profile after pod restart [Timeout:75m][Slow][Serial][Disruptive]",
 		g.SpecTimeout(70*time.Minute), func(ctx g.SpecContext) {
+			// Operator-support adjustment (why this is not migrated here): the
+			// cluster TLS profile enforcement this spec verifies (master commit
+			// ef39ffe97, gated on the TLS adherence policy) is not part of this
+			// branch's operator. Tracked in WINC-1998.
+			g.Skip("release-4.22 operator does not enforce the cluster TLS profile; see WINC-1998")
 
 			g.By("Save original apiserver TLS configuration")
 			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
@@ -2743,6 +2764,11 @@ spec:
 	// the runner has another 5m.
 	g.It("Author:rrasouli-Medium-90120-[tls-adherence]-WMCO metrics endpoint enforces Custom TLS profile with specific cipher suites [Timeout:65m][Serial][Disruptive]",
 		g.SpecTimeout(60*time.Minute), func(ctx g.SpecContext) {
+			// Operator-support adjustment (why this is not migrated here): the
+			// cluster TLS profile enforcement this spec verifies (master commit
+			// ef39ffe97, gated on the TLS adherence policy) is not part of this
+			// branch's operator. Tracked in WINC-1998.
+			g.Skip("release-4.22 operator does not enforce the cluster TLS profile; see WINC-1998")
 
 			g.By("Save original apiserver TLS configuration")
 			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
