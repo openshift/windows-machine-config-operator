@@ -1,83 +1,178 @@
-// windows-machine-config-operator-tests-ext is the OTE (OpenShift Tests Extension)
-// binary for Windows Containers tests. Tests are registered as plain Go functions
-// using upstream Ginkgo, without the OpenShift Ginkgo fork.
+// wmco-tests-ext is the OTE (OpenShift Tests Extension) binary for WMCO.
+// Tests are standard Ginkgo g.Describe/g.It blocks under ote/test/e2e/.
+// BuildExtensionTestSpecsFromOpenShiftGinkgoSuite() discovers them automatically,
+// so adding a new test only requires a new g.It block -- no registration code needed.
 //
 // References:
-//   - OTE Integration Guide: https://github.com/openshift-eng/openshift-tests-extension
+//   - OTE framework: https://github.com/openshift-eng/openshift-tests-extension
+//   - Migration epic: https://issues.redhat.com/browse/WINC-1536
 package main
 
 import (
-	"context"
+	"fmt"
 	"os"
+	"regexp"
+	"strings"
+	"time"
 
-	otecmd "github.com/openshift-eng/openshift-tests-extension/pkg/cmd"
+	"github.com/openshift-eng/openshift-tests-extension/pkg/cmd"
 	e "github.com/openshift-eng/openshift-tests-extension/pkg/extension"
 	et "github.com/openshift-eng/openshift-tests-extension/pkg/extension/extensiontests"
+	g "github.com/openshift-eng/openshift-tests-extension/pkg/ginkgo"
+	"github.com/openshift/origin/test/extended/util"
+	compat_otp "github.com/openshift/origin/test/extended/util/compat_otp"
 	"github.com/spf13/cobra"
+	"k8s.io/component-base/logs"
+	framework "k8s.io/kubernetes/test/e2e/framework"
 
-	"github.com/openshift/windows-machine-config-operator/ote/test/extended"
-	"github.com/openshift/windows-machine-config-operator/ote/test/extended/cli"
+	_ "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
+const tlsAdherenceResourcePool = "wmco-tls-adherence"
+
+// platformTagPattern matches the [platform:<name>] tags that limit a test to one or more clouds.
+var platformTagPattern = regexp.MustCompile(`\[platform:([a-z]+)\]`)
+
 func main() {
+	util.InitStandardFlags()
+	framework.AfterReadingAllFlags(&framework.TestContext)
+
+	logs.InitLogs()
+	defer logs.FlushLogs()
+
 	registry := e.NewRegistry()
 	ext := e.NewExtension("openshift", "payload", "windows-machine-config-operator")
 
-	// All WINC tests - used for full runs and informing jobs.
-	// No qualifier needed: all tests in this binary are WINC tests.
-	ext.AddSuite(e.Suite{
-		Name: "windows/all",
-	})
+	registerSuites(ext)
 
-	// Parallel subset: non-Serial, non-Slow, non-Disruptive tests.
-	ext.AddSuite(e.Suite{
-		Name: "windows/parallel",
-		Qualifiers: []string{
-			`!name.contains("[Serial]") && !name.contains("[Slow]") && !name.contains("[Disruptive]")`,
-		},
-	})
-
-	// Serial subset: tests that must run in isolation.
-	ext.AddSuite(e.Suite{
-		Name: "windows/serial",
-		Qualifiers: []string{
-			`name.contains("[Serial]")`,
-		},
-	})
-
-	// Storage-specific tests.
-	ext.AddSuite(e.Suite{
-		Name: "windows/storage",
-		Qualifiers: []string{
-			`name.contains("storage")`,
-		},
-	})
-
-	// Register test specs manually — no OpenShift Ginkgo fork required.
-	specs := et.ExtensionTestSpecs{
-		{
-			Name: "[sig-windows] Windows_Containers Author:rrasouli-Smokerun-Medium-37362-[wmco] wmco using correct golang version [OTP]",
-			Run: func(ctx context.Context) *et.ExtensionTestResult {
-				if err := extended.CheckWmcoGolangVersion(ctx, cli.NewCLIWithoutNamespace()); err != nil {
-					return &et.ExtensionTestResult{Result: et.ResultFailed, Output: err.Error()}
-				}
-				return &et.ExtensionTestResult{Result: et.ResultPassed}
-			},
-		},
+	allSpecs, err := g.BuildExtensionTestSpecsFromOpenShiftGinkgoSuite()
+	if err != nil {
+		panic(fmt.Errorf("couldn't build extension test specs from ginkgo: %w", err))
 	}
 
-	ext.AddSpecs(specs)
+	componentSpecs := allSpecs.Select(func(spec *et.ExtensionTestSpec) bool {
+		for _, loc := range spec.CodeLocations {
+			if strings.Contains(loc, "/test/e2e/") &&
+				!strings.Contains(loc, "/go/pkg/mod/") &&
+				!strings.Contains(loc, "/vendor/") {
+				return true
+			}
+		}
+		return false
+	})
+
+	componentSpecs.AddBeforeAll(func() {
+		if err := compat_otp.InitTest(false); err != nil {
+			panic(err)
+		}
+		util.WithCleanup(func() {})
+	})
+
+	componentSpecs.Walk(func(spec *et.ExtensionTestSpec) {
+		for label := range spec.Labels {
+			if strings.HasPrefix(label, "Platform:") {
+				spec.Include(et.PlatformEquals(strings.TrimPrefix(label, "Platform:")))
+			}
+		}
+		// A test may name several [platform:x] tags to run on any of them, so every match is
+		// added as an alternative instead of narrowing the test to the last tag.
+		for _, match := range platformTagPattern.FindAllStringSubmatch(spec.Name, -1) {
+			spec.Include(et.PlatformEquals(match[1]))
+		}
+		// Disconnected-only tests carry the OTP "DisconnectedOnly" name tag and are selected the
+		// same way as "ConnectedOnly" tests: by the jobs' suite and TEST_SKIPS. No WMCO job passes
+		// --external-connectivity, so an environment selector here would silently drop the test
+		// from the one job that should run it.
+		spec.Lifecycle = et.LifecycleBlocking
+		if strings.Contains(spec.Name, "[tls-adherence]") {
+			if spec.Resources.ResourcePools == nil {
+				spec.Resources.ResourcePools = map[string]int{}
+			}
+			spec.Resources.ResourcePools[tlsAdherenceResourcePool] = 1
+		}
+	})
+
+	ext.AddSpecs(componentSpecs)
 	registry.Register(ext)
 
 	root := &cobra.Command{
-		Use:   "windows-machine-config-operator-tests-ext",
-		Short: "OpenShift Windows Containers test extension (OTE)",
-		Long:  "Runs the WINC test suite as an OpenShift Tests Extension binary.",
+		Use:   "wmco-tests-ext",
+		Short: "WMCO OpenShift Tests Extension (OTE) binary",
+		Long:  "Windows Machine Config Operator Tests",
 	}
+	root.AddCommand(cmd.DefaultExtensionCommands(registry)...)
 
-	root.AddCommand(otecmd.DefaultExtensionCommands(registry)...)
-
-	if err := root.Execute(); err != nil {
+	if err := func() error {
+		return root.Execute()
+	}(); err != nil {
+		logs.FlushLogs()
 		os.Exit(1)
+	}
+}
+
+func registerSuites(ext *e.Extension) {
+	// The byoh-pool specs perform several full WMCO bootstraps and deconfigurations
+	// on one reserved host. The DNS cases can legitimately run past 45 minutes when
+	// the same-job handoff pays a temporary pool-address bootstrap ahead of their
+	// own two bootstraps, so the suite declares its own per-test budget instead of
+	// inheriting the harness default: origin honors this timeout for every spec it
+	// selects from the suite.
+	byohPoolTestTimeout := 70 * time.Minute
+	suites := []e.Suite{
+		{
+			Name:    "windows-machine-config-operator/conformance/parallel",
+			Parents: []string{"openshift/conformance/parallel"},
+			Qualifiers: []string{
+				`name.contains("[Level0]") && !(name.contains("[Serial]") || name.contains("[Disruptive]"))`,
+			},
+		},
+		{
+			Name:    "windows-machine-config-operator/conformance/serial",
+			Parents: []string{"openshift/conformance/serial"},
+			Qualifiers: []string{
+				`name.contains("[Level0]") && name.contains("[Serial]") && !name.contains("[Disruptive]")`,
+			},
+		},
+		{
+			Name:       "windows-machine-config-operator/disruptive",
+			Parents:    []string{"openshift/disruptive"},
+			Qualifiers: []string{`name.contains("[Disruptive]") && !name.contains("[BYOHPool]")`},
+		},
+		{
+			Name:       "windows-machine-config-operator/proxy",
+			Parents:    []string{"openshift/disruptive"},
+			Qualifiers: []string{`name.contains("[node-proxy]")`},
+		},
+		{
+			Name:          "windows-machine-config-operator/tls-adherence",
+			Parents:       []string{"openshift/disruptive"},
+			Qualifiers:    []string{`name.contains("[tls-adherence]")`},
+			ResourcePools: map[string]int{tlsAdherenceResourcePool: 1},
+		},
+		{
+			Name:       "windows-machine-config-operator/non-disruptive",
+			Qualifiers: []string{`!name.contains("[Disruptive]")`},
+		},
+		// release-verification keeps release validation focused on stable Smokerun
+		// coverage while excluding upgrade/connected/disruptive/serial scopes.
+		{
+			Name:       "windows-machine-config-operator/release-verification",
+			Qualifiers: []string{`name.contains("Smokerun") && !name.contains("ChkUpgrade") && !name.contains("ConnectedOnly") && !name.contains("[Disruptive]") && !name.contains("[Serial]")`},
+		},
+		{
+			Name:        "windows-machine-config-operator/byoh-pool",
+			Qualifiers:  []string{`name.contains("[BYOHPool]")`},
+			TestTimeout: &byohPoolTestTimeout,
+		},
+		{
+			Name:       "windows-machine-config-operator/smokerun",
+			Qualifiers: []string{`name.contains("Smokerun")`},
+		},
+		{
+			Name: "windows-machine-config-operator/all",
+		},
+	}
+	for _, suite := range suites {
+		ext.AddSuite(suite)
 	}
 }
