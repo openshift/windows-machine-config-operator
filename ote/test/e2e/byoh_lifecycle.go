@@ -596,6 +596,36 @@ func (f *suppliedBYOHLifecycle) authority(ctx context.Context) error {
 	return nil
 }
 
+// poolReleasedShape reports whether the live pool is in exactly this attempt's
+// committed released shape: same UID and records, owner and teardown markers
+// cleared, recorded DNS alias unchanged. The release may have landed while its
+// response was lost; every read path a cleanup retry performs accepts the shape,
+// so the retry reaches releaseOwnership, which performs the same acceptance
+// before discharging the claim. Writes never accept it.
+func poolReleasedShape(pool, cached *corev1.ConfigMap) bool {
+	if pool == nil || cached == nil {
+		return false
+	}
+	return pool.UID == cached.UID && maps.Equal(pool.Data, cached.Data) &&
+		pool.Annotations[lifecycleOwner] == "" && pool.Annotations[lifecycleTeardown] == "" &&
+		pool.Annotations[lifecycleDNSAlias] == cached.Annotations[lifecycleDNSAlias]
+}
+
+// authorityUnlessReleased is the read-side counterpart of authority: a cleanup
+// retry after this attempt's committed release must still be able to verify the
+// instances snapshot and reach releaseOwnership, although the release cleared
+// the pool's owner marker. Mutation paths keep the strict authority.
+func (f *suppliedBYOHLifecycle) authorityUnlessReleased(ctx context.Context) error {
+	pool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if poolReleasedShape(pool, f.pool) {
+		return nil
+	}
+	return f.authority(ctx)
+}
+
 func (f *suppliedBYOHLifecycle) setRegistration(ctx context.Context, present bool) error {
 	return f.setRegistrationKey(ctx, f.address, present)
 }
@@ -764,15 +794,15 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 
 // expectedWithdrawalAnnotations reports whether the live windows-instances
 // annotations are consistent with this attempt's own state at an absent-key
-// reconciliation. Two outcomes are its own; anything else is foreign drift and
-// is adopted by no one. Either the live annotations equal the last confirmed
+// reconciliation. Three outcomes are its own; anything else is foreign drift
+// and is adopted by no one. The live annotations equal the last confirmed
 // state -- the key was never written, or a previous confirmed cycle already
 // withdrew it -- or they are the exact result of this attempt's own
 // committed-but-unconfirmed withdrawal, whose bounded readback expired after
 // the write landed: that write stamps this attempt's ownership, plus the
-// teardown marker a proof-gated lifecycle's withdrawal also stamps. Refusing
-// the latter would strand the cleanup behind a state this attempt itself
-// produced.
+// teardown marker a proof-gated lifecycle's withdrawal also stamps -- or
+// they are the exact result of this attempt's own committed instances
+// release: the owner and teardown markers cleared, everything else intact.
 func (f *suppliedBYOHLifecycle) expectedWithdrawalAnnotations(live map[string]string) bool {
 	if maps.Equal(f.instances.Annotations, live) {
 		return true
@@ -785,7 +815,19 @@ func (f *suppliedBYOHLifecycle) expectedWithdrawalAnnotations(live map[string]st
 	if f.deconfiguredProof != nil {
 		expected[lifecycleTeardown] = f.owner
 	}
-	return maps.Equal(expected, live)
+	if maps.Equal(expected, live) {
+		return true
+	}
+	// This attempt's own committed instances release: the owner and teardown
+	// markers are cleared, everything else intact. A repeated cleanup pass
+	// after the lost response accepts it; a foreign marker is anything else.
+	released := maps.Clone(f.instances.Annotations)
+	if released == nil {
+		released = map[string]string{}
+	}
+	delete(released, lifecycleOwner)
+	delete(released, lifecycleTeardown)
+	return maps.Equal(released, live)
 }
 
 func (f *suppliedBYOHLifecycle) reset(ctx context.Context) error {
@@ -800,14 +842,16 @@ func (f *suppliedBYOHLifecycle) reset(ctx context.Context) error {
 	// itself rides out the same wave. The system still converges - a later spec on
 	// the same pool observed the removal - so the wait must be able to see it.
 	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 20*time.Minute, true, func(ctx context.Context) (bool, error) {
-		if err := f.authority(ctx); err != nil {
+		if err := f.authorityUnlessReleased(ctx); err != nil {
 			return false, err
 		}
 		cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
-		if cm.UID != f.instances.UID || !maps.Equal(cm.Data, f.instances.Data) || cm.Annotations[lifecycleOwner] != f.owner {
+		if cm.UID != f.instances.UID || !maps.Equal(cm.Data, f.instances.Data) || (cm.Annotations[lifecycleOwner] != f.owner && cm.Annotations[lifecycleOwner] != "") {
+			// The owner marker may be intact (normal teardown) or cleared by this
+			// attempt's own committed instances release; a foreign marker is refused.
 			return false, fmt.Errorf("registration changed during WMCO teardown")
 		}
 		node, err := f.core.Nodes().Get(ctx, expectedName, metav1.GetOptions{})
@@ -872,6 +916,11 @@ func (f *suppliedBYOHLifecycle) prepareForRegistration(ctx context.Context) erro
 					return fmt.Errorf("failed to unwind the adopted alias registration: %w", err)
 				}
 			}
+			// Both registrations are gone and the Node identity is no longer
+			// held: a later registration that fails before a Node appears must
+			// not route cleanup through the configured-host probe. A failed
+			// unwind returns above with the flag preserved.
+			f.hostConfiguredReceived = false
 			return nil
 		}
 		return f.deconfigure(ctx)
@@ -892,7 +941,7 @@ func (f *suppliedBYOHLifecycle) prepareForRegistration(ctx context.Context) erro
 // registrationConfigMap returns the live windows-instances ConfigMap after validating that
 // it is still the object this lifecycle owns.
 func (f *suppliedBYOHLifecycle) registrationConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	if err := f.authority(ctx); err != nil {
+	if err := f.authorityUnlessReleased(ctx); err != nil {
 		return nil, err
 	}
 	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
@@ -1091,6 +1140,47 @@ func (f *suppliedBYOHLifecycle) reconcilePendingAliasInsertions(ctx context.Cont
 	return nil
 }
 
+// reconcilePendingAliasWithdrawals adopts the live registration snapshot when
+// the only delta from the last confirmed one is this attempt's own committed
+// alias withdrawals: the write may have landed while its confirmation was
+// lost, leaving the cached snapshot carrying an alias the live ConfigMap no
+// longer has. The pool-key withdrawal's data-equality guard would refuse
+// every retry against that stale snapshot, so the live state is adopted
+// here instead. The UID, marker and full-data checks are the ones the
+// withdrawal itself performs, and the alias stays tracked: the alias
+// withdrawal that follows still reaches the Node-removal wait and only
+// then untracks it.
+func (f *suppliedBYOHLifecycle) reconcilePendingAliasWithdrawals(ctx context.Context) error {
+	cm, err := f.registrationConfigMap(ctx)
+	if err != nil {
+		return err
+	}
+	pending := maps.Clone(f.instances.Data)
+	changed := false
+	for _, alias := range f.registrationAliases {
+		if _, live := cm.Data[alias]; live {
+			continue
+		}
+		if _, cached := f.instances.Data[alias]; !cached {
+			continue
+		}
+		delete(pending, alias)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if !maps.Equal(pending, cm.Data) {
+		return fmt.Errorf("registration changed beyond this attempt's pending alias withdrawal; refusing the live state")
+	}
+	if !f.expectedWithdrawalAnnotations(cm.Annotations) {
+		return fmt.Errorf("registration annotations changed while reconciling the pending alias withdrawal; refusing the live state")
+	}
+	f.instances = cm
+	e2e.Logf("BYOH lifecycle: reconciled the pending alias withdrawal before the pool-key withdrawal")
+	return nil
+}
+
 // trackResumedAlias records an alias a previous attempt of this spec already
 // converged: registerKey is the only registration path that tracks an alias for
 // the cleanup, and the resumed flow skips it, so without this a later failure
@@ -1217,7 +1307,7 @@ func (f *suppliedBYOHLifecycle) waitForNoHostNode(ctx context.Context, key strin
 	}
 	views := []hostAddressView{{key, addressType}, {f.address, f.addressType}}
 	err = wait.PollUntilContextTimeout(ctx, 5*time.Second, 20*time.Minute, true, func(ctx context.Context) (bool, error) {
-		if err := f.authority(ctx); err != nil {
+		if err := f.authorityUnlessReleased(ctx); err != nil {
 			return false, err
 		}
 		// The workload guard runs before the Node list: it can wait out transient
@@ -1458,6 +1548,14 @@ func (f *suppliedBYOHLifecycle) cleanup(ctx context.Context) error {
 		if err := f.reconcilePendingAliasInsertions(ctx); err != nil {
 			return fmt.Errorf("cleanup unproved; selected host remains allocated: %w", err)
 		}
+		// A committed-but-unconfirmed alias withdrawal leaves the cache carrying
+		// an alias the live ConfigMap no longer has; the pool-key withdrawal
+		// below refuses its data-equality guard against that snapshot forever.
+		// Reconcile the exact withdrawal first; the alias stays tracked so the
+		// alias withdrawal that follows performs the Node-removal wait.
+		if err := f.reconcilePendingAliasWithdrawals(ctx); err != nil {
+			return fmt.Errorf("cleanup unproved; selected host remains allocated: %w", err)
+		}
 		if err := f.withdrawRegistrationSilent(ctx, f.address); err != nil {
 			return fmt.Errorf("cleanup unproved; selected host remains allocated: %w", err)
 		}
@@ -1564,9 +1662,7 @@ func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
 	// exact released shape lets a repeated cleanup pass finish; the instances
 	// side below accepts the same shape. A changed alias or a foreign marker
 	// stays refused.
-	poolReleased := pool.UID == f.pool.UID && maps.Equal(pool.Data, f.pool.Data) &&
-		poolOwner == "" && pool.Annotations[lifecycleTeardown] == "" &&
-		pool.Annotations[lifecycleDNSAlias] == f.pool.Annotations[lifecycleDNSAlias]
+	poolReleased := poolReleasedShape(pool, f.pool)
 	// The pool is verified first: its records are the whitelist the registration
 	// check below relies on. The teardown marker and the recorded DNS alias are
 	// part of the snapshot: a marker stamped or an alias changed after the last
