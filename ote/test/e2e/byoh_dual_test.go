@@ -370,14 +370,26 @@ func TestPrepareForRegistrationUnwindsAdoptedDualState(t *testing.T) {
 	// WMCO removes the Node only when the LAST registration key is withdrawn,
 	// so the Node stays present through the pool-key withdrawal and disappears
 	// with the alias: the reactor removes it when the alias key leaves the
-	// instances ConfigMap, exercising the real wait instead of pre-deleting it.
+	// instances ConfigMap, exercising the real wait instead of pre-deleting
+	// it. The pool-key withdrawal update keeps the alias live, so the same
+	// reactor records that the Node still exists at that moment. (The fake
+	// seeds f.node in the tracker — dualFixture constructs it there.)
+	f.hostConfiguredReceived = true // adopted configured host in the dual state
 	nodeRemoved := false
+	poolWithdrawalNodeStillPresent := false
+	sawPoolWithdrawal := false
 	client.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
 		cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
 		if cm.Name != suppliedInstances {
 			return false, nil, nil
 		}
-		if _, aliasGone := cm.Data[dns]; !aliasGone {
+		if _, aliasPresent := cm.Data[dns]; aliasPresent {
+			// The pool-key withdrawal keeps the alias live: WMCO holds the
+			// Node until the last key goes, so it must still exist here.
+			sawPoolWithdrawal = true
+			if _, err := client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("nodes"), "", f.node.Name); err == nil {
+				poolWithdrawalNodeStillPresent = true
+			}
 			return false, nil, nil
 		}
 		if nodeRemoved {
@@ -391,7 +403,10 @@ func TestPrepareForRegistrationUnwindsAdoptedDualState(t *testing.T) {
 	})
 
 	require.NoError(t, f.prepareForRegistration(ctx))
+	require.True(t, sawPoolWithdrawal, "the fixture must observe the pool-key withdrawal")
+	require.True(t, poolWithdrawalNodeStillPresent, "the Node must still exist during the pool-key withdrawal")
 	require.True(t, nodeRemoved, "the Node must survive the pool-key withdrawal and disappear only with the alias")
+	require.False(t, f.hostConfiguredReceived, "the unwind must clear the received-configured flag")
 	current, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Empty(t, current.Data[f.address], "the pool-address registration must be withdrawn")
@@ -428,4 +443,138 @@ func TestReleaseResumesAfterCommittedPoolRelease(t *testing.T) {
 
 	require.NoError(t, f.releaseOwnership(ctx), "the repeated release pass must accept this attempt's own committed pool release")
 	require.False(t, f.claimed, "the confirmed release must discharge the claim")
+}
+
+func TestReconcilePendingAliasWithdrawal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("adopts the committed withdrawal", func(t *testing.T) {
+		f, client, dns := dualFixture(t)
+		ctx := context.Background()
+		f.registrationAliases = []string{dns}
+
+		// The alias withdrawal committed but its confirmation was lost: the
+		// live ConfigMap no longer carries the alias while the cache still
+		// does. The reconcile adopts the exact withdrawal delta and keeps the
+		// alias tracked for the removal wait.
+		live, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+		require.NoError(t, err)
+		delete(live.Data, dns)
+		_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, live, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		require.NoError(t, f.reconcilePendingAliasWithdrawals(ctx))
+		require.NotContains(t, f.instances.Data, dns, "the cache must adopt the committed withdrawal")
+		require.Contains(t, f.registrationAliases, dns, "the alias stays tracked so the Node-removal wait still runs")
+	})
+
+	t.Run("refuses foreign data drift", func(t *testing.T) {
+		f, client, dns := dualFixture(t)
+		ctx := context.Background()
+		f.registrationAliases = []string{dns}
+
+		live, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+		require.NoError(t, err)
+		delete(live.Data, dns)
+		live.Data[f.address] = "username=other"
+		_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, live, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		err = f.reconcilePendingAliasWithdrawals(ctx)
+		require.Error(t, err, "a change beyond the withdrawal delta must be refused")
+		require.Contains(t, f.instances.Data, dns, "the cache must stay at the last confirmed state on refusal")
+	})
+
+	t.Run("refuses a partial marker change", func(t *testing.T) {
+		f, client, dns := dualFixture(t)
+		ctx := context.Background()
+		f.registrationAliases = []string{dns}
+
+		live, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+		require.NoError(t, err)
+		delete(live.Data, dns)
+		delete(live.Annotations, lifecycleTeardown)
+		_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, live, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		err = f.reconcilePendingAliasWithdrawals(ctx)
+		require.Error(t, err, "a partial marker change is neither this attempt's withdrawal nor its release")
+		require.Contains(t, f.instances.Data, dns, "the cache must stay at the last confirmed state on refusal")
+	})
+}
+
+func TestCleanupReconcilesCommittedAliasWithdrawal(t *testing.T) {
+	t.Parallel()
+	f, client, dns := dualFixture(t)
+	ctx := context.Background()
+	f.duplicateRegistration = true
+	f.registrationAliases = []string{dns}
+	f.mutated = true
+
+	// The state a prior cleanup attempt left behind: the pool withdrawal was
+	// adopted into the cache, the alias withdrawal then committed with its
+	// confirmation lost -- the live ConfigMap no longer carries the alias
+	// while the cache does -- and WMCO removed the Node once the last key
+	// went. Every later cleanup pass must reconcile the exact withdrawal and
+	// finish instead of refusing the mismatch forever.
+	live, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(live.Data, f.address) // the pool withdrawal that the previous pass adopted
+	delete(live.Data, dns)       // the alias withdrawal whose confirmation was lost
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	// The cache the previous pass adopted: pool key gone, alias still present.
+	adopted := f.instances.DeepCopy()
+	delete(adopted.Data, f.address)
+	f.instances = adopted
+	require.NoError(t, client.CoreV1().Nodes().Delete(ctx, f.node.Name, metav1.DeleteOptions{}))
+
+	require.NoError(t, f.cleanup(ctx))
+	require.Empty(t, f.registrationAliases, "the alias must be retired once its removal is proven")
+	require.False(t, f.claimed, "the claim must be discharged once the release is confirmed")
+	require.False(t, f.mutated, "a finished cleanup clears the mutated claim")
+}
+
+func TestCleanupResumesAfterCommittedPoolRelease(t *testing.T) {
+	t.Parallel()
+	f, client := lifecycleFixture(t)
+	ctx := context.Background()
+
+	// A completed pass leaves only the unconfirmed releases behind: both
+	// registrations withdrawn and the Node removed, the claim still set.
+	mirrorDeconfiguredHandoff(t, f, client)
+	f.duplicateRegistration = true
+	f.mutated = true
+
+	// The instances and pool releases committed but their responses were lost:
+	// the live ConfigMaps are released while the cached snapshots still carry
+	// the markers.
+	claimedInstances := f.instances.DeepCopy()
+	claimedInstances.Annotations[lifecycleOwner] = f.owner
+	claimedInstances.Annotations[lifecycleTeardown] = f.owner
+	claimI, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, claimedInstances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.instances = claimI
+	claimedPool := f.pool.DeepCopy()
+	claimedPool.Annotations[lifecycleOwner] = f.owner
+	claimedPool.Annotations[lifecycleTeardown] = f.owner
+	claimP, err := client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, claimedPool, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	f.pool = claimP
+	f.claimed = true
+
+	releasedInstances := claimI.DeepCopy()
+	delete(releasedInstances.Annotations, lifecycleOwner)
+	delete(releasedInstances.Annotations, lifecycleTeardown)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, releasedInstances, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	releasedPool := claimP.DeepCopy()
+	delete(releasedPool.Annotations, lifecycleOwner)
+	delete(releasedPool.Annotations, lifecycleTeardown)
+	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, releasedPool, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, f.cleanup(ctx), "the repeated cleanup pass must reach the released-shape acceptance and finish")
+	require.False(t, f.claimed, "the confirmed release must discharge the claim")
+	require.False(t, f.mutated)
 }
