@@ -2,6 +2,7 @@ package winc
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -42,6 +43,26 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		zone := getAvailabilityZone(oc)
 		msName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
 		waitForWindowsMachineSetSettled(ctx, oc, msName, 20*time.Minute, 2*time.Minute)
+		// A previous spec can change the user data or private key, which makes WMCO clear the
+		// pub-key-hash annotation on Windows nodes and recreate their Machines one at a time. A
+		// node can therefore be Ready and still be deleted minutes later. Wait for WMCO to
+		// restore the user-data secret first: it does so only after clearing the annotations.
+		g.By("Waiting for WMCO to reconcile the Windows user data")
+		privateKeyFile := extractPrivateKeyToFile(oc)
+		defer func() {
+			if err := os.Remove(privateKeyFile); err != nil {
+				e2e.Logf("Warning: failed to remove temporary private key file: %v", err)
+			}
+		}()
+		expectedKeyHash, err := publicKeyHashFromPrivateKey(privateKeyFile)
+		o.Expect(err).NotTo(o.HaveOccurred())
+		publicKey, err := publicKeyFromPrivateKey(privateKeyFile)
+		o.Expect(err).NotTo(o.HaveOccurred())
+		waitForUserDataSecretCurrent(ctx, oc, publicKey, 5*time.Minute)
+		g.By("Waiting for the Windows nodes to use the current private key")
+		expectedNodes, err := getMachineSetReplicas(oc, msName)
+		o.Expect(err).NotTo(o.HaveOccurred())
+		waitForMachineSetNodesReadyWithKeyHash(ctx, oc, msName, expectedNodes, expectedKeyHash, 20*time.Minute)
 		// The workloads have to be gone before the CSI node driver is removed: uninstalling the
 		// driver first leaves Windows pods that cannot terminate, and their namespace then stays
 		// Terminating for hours because the pods are never deleted.

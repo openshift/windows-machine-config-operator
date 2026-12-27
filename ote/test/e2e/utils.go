@@ -534,6 +534,34 @@ func derivePublicKeyFromSecret(oc *exutil.CLI) string {
 	return pubKey
 }
 
+// waitForUserDataSecretCurrent waits until the windows-user-data secret contains publicKey.
+// WMCO clears the machine-backed nodes' pub-key-hash annotations before it restores the
+// user-data secret, so once the secret is current any pending annotation clear has already
+// been applied and the caller can safely wait for the nodes to be re-provisioned.
+func waitForUserDataSecretCurrent(ctx context.Context, oc *exutil.CLI, publicKey string, timeout time.Duration) {
+	pollErr := wait.PollUntilContextTimeout(ctx, 10*time.Second, timeout, true, func(_ context.Context) (bool, error) {
+		encoded, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
+			"secret", "windows-user-data", "-n", mcoNamespace,
+			"-o=jsonpath={.data.userData}").Output()
+		if err != nil {
+			e2e.Logf("Error reading windows-user-data secret: %v", err)
+			return false, nil
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			e2e.Logf("Error decoding windows-user-data secret: %v", err)
+			return false, nil
+		}
+		if !strings.Contains(string(decoded), publicKey) {
+			e2e.Logf("windows-user-data secret does not yet contain the current public key")
+			return false, nil
+		}
+		return true, nil
+	})
+	compat_otp.AssertWaitPollNoErr(pollErr, fmt.Sprintf(
+		"windows-user-data secret did not contain the current public key within %v", timeout))
+}
+
 // isBYOH returns true if the node has the BYOH label set to "true".
 func isBYOH(oc *exutil.CLI, nodeName string) bool {
 	byohLabel, err := oc.AsAdmin().WithoutNamespace().Run("get").
@@ -883,6 +911,43 @@ func waitForMachineSetNodesReady(oc *exutil.CLI, machineSetName string, expected
 	})
 	compat_otp.AssertWaitPollNoErr(pollErr, fmt.Sprintf(
 		"MachineSet %s did not have %d Ready machine nodes within %v (%s)",
+		machineSetName, expectedCount, timeout, machinesetTimeoutDiagnostics(oc, machineSetName)))
+}
+
+// waitForMachineSetNodesReadyWithKeyHash waits until expectedCount nodes registered by the
+// Machines of machineSetName are Ready and carry expectedKeyHash. A node whose pub-key-hash
+// annotation was cleared (for example after a user-data change) is about to be deleted and
+// recreated by WMCO, so waiting for Ready alone is not enough.
+func waitForMachineSetNodesReadyWithKeyHash(ctx context.Context, oc *exutil.CLI, machineSetName string,
+	expectedCount int, expectedKeyHash string, timeout time.Duration) {
+	pollErr := wait.PollUntilContextTimeout(ctx, 15*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		snapshot, err := observeWindowsMachineSet(oc, machineSetName)
+		if err != nil {
+			e2e.Logf("Error observing MachineSet %s: %v", machineSetName, err)
+			return false, nil
+		}
+		if snapshot.Deleting != 0 || len(snapshot.Machines) != expectedCount {
+			e2e.Logf("MachineSet %s still has %d deleting Machine(s) and %d/%d active Machine(s)",
+				machineSetName, snapshot.Deleting, len(snapshot.Machines), expectedCount)
+			return false, nil
+		}
+		nodeNames, err := machineSetNodeNames(oc, machineSetName)
+		if err != nil {
+			e2e.Logf("Error listing the machines of %s: %v", machineSetName, err)
+			return false, nil
+		}
+		ready, err := targetNodesReadyWithKeyHash(ctx, oc.AdminKubeClient().CoreV1().Nodes(),
+			nodeNames, expectedCount, expectedKeyHash)
+		if err != nil {
+			e2e.Logf("Error checking the nodes of %s: %v", machineSetName, err)
+			return false, nil
+		}
+		e2e.Logf("MachineSet %s nodes Ready with the current public key: %t (machine nodes: %v)",
+			machineSetName, ready, nodeNames)
+		return ready, nil
+	})
+	compat_otp.AssertWaitPollNoErr(pollErr, fmt.Sprintf(
+		"MachineSet %s did not have %d Ready nodes with the current public key hash within %v (%s)",
 		machineSetName, expectedCount, timeout, machinesetTimeoutDiagnostics(oc, machineSetName)))
 }
 
@@ -3361,6 +3426,15 @@ func publicKeyHashFromPrivateKey(privateKeyPath string) (string, error) {
 		return "", fmt.Errorf("read private key: %w", err)
 	}
 	return publicKeyHashFromPrivateKeyBytes(privateKey)
+}
+
+// publicKeyFromPrivateKey returns the authorized_keys form of the public key for privateKeyPath.
+func publicKeyFromPrivateKey(privateKeyPath string) (string, error) {
+	privateKey, err := os.ReadFile(privateKeyPath)
+	if err != nil {
+		return "", fmt.Errorf("read private key: %w", err)
+	}
+	return authorizedKeyFromPrivateKey(privateKey)
 }
 
 // getNodeNamesFromMachineSet is an error-aware form of Origin's MachineSet helper for use in a poll.

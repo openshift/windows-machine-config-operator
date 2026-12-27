@@ -88,9 +88,11 @@ func installWindowsCSIDriver(oc *exutil.CLI, platform string) error {
 		return fmt.Errorf("failed to apply the Windows CSI driver manifest: %w", err)
 	}
 
-	// The DaemonSet selects Windows nodes only, so it must become ready on each of them.
+	// The DaemonSet selects Windows nodes only, so it must become ready on each of them. A
+	// freshly provisioned Windows node needs several minutes after its VM is running before
+	// the driver pod can start, so allow more than the node configuration time.
 	expectedReplicas := len(getWindowsHostNames(oc))
-	const timeout = 5 * time.Minute
+	const timeout = 10 * time.Minute
 	pollErr := wait.Poll(10*time.Second, timeout, func() (bool, error) {
 		out, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 			"daemonset", driverName, "-n", csiDriverNamespace,
@@ -98,7 +100,9 @@ func installWindowsCSIDriver(oc *exutil.CLI, platform string) error {
 		if err != nil {
 			return false, nil
 		}
-		return strings.TrimSpace(out) == fmt.Sprintf("%d", expectedReplicas), nil
+		numberReady := strings.TrimSpace(out)
+		e2e.Logf("Windows CSI driver %s ready pods: %s/%d", driverName, numberReady, expectedReplicas)
+		return numberReady == fmt.Sprintf("%d", expectedReplicas), nil
 	})
 	compat_otp.AssertWaitPollNoErr(pollErr,
 		fmt.Sprintf("Windows CSI driver %s is not ready on all %d Windows nodes after %v", driverName, expectedReplicas, timeout))
