@@ -184,7 +184,7 @@ func waitForWMCOTLSEndpoint(ctx context.Context, interval time.Duration,
 			lastErr = fmt.Errorf("endpoint %s probe unavailable", address)
 			return false, nil
 		}
-		if isTLSTransportFailure(output) {
+		if IsTLSTransportFailure(output) {
 			lastErr = fmt.Errorf("WMCO TLS endpoint %s transport unavailable", address)
 			return false, nil
 		}
@@ -256,7 +256,7 @@ func sanitizeTLSReadinessError(err error) string {
 	return detail
 }
 
-func isTLSTransportFailure(output string) bool {
+func IsTLSTransportFailure(output string) bool {
 	lower := strings.ToLower(output)
 	return strings.Contains(lower, "connection refused") || strings.Contains(lower, "connect:errno=") ||
 		strings.Contains(lower, "connection reset by peer")
@@ -266,7 +266,7 @@ func isTransientWMCOTLSTransportError(err error) bool {
 	return isTransientTLSRecoveryError(err) || strings.Contains(strings.ToLower(err.Error()), "unexpected eof")
 }
 
-func isAllowedCustomTLSCipher(output string) bool {
+func IsAllowedCustomTLSCipher(output string) bool {
 	for _, cipher := range []string{
 		"ECDHE-RSA-AES128-GCM-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
 		"ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",

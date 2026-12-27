@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"context"
@@ -15,6 +15,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 func lifecycleFixture(t *testing.T) (*suppliedBYOHLifecycle, *fake.Clientset) {
@@ -29,8 +31,8 @@ func lifecycleFixtureWithAddressType(t *testing.T, addressType string) (*supplie
 		addresses = []string{"host1.example.test", "host2.example.test", "host3.example.test"}
 		nodeAddressType = corev1.NodeInternalDNS
 	}
-	pool := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: suppliedPool, Namespace: wmcoNamespace, UID: "pool", ResourceVersion: "1", Annotations: map[string]string{"unrelated": "keep"}}, Data: map[string]string{}}
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: suppliedInstances, Namespace: wmcoNamespace, UID: "instances", ResourceVersion: "1", Labels: map[string]string{"unrelated": "keep"}, Annotations: map[string]string{"unrelated": "keep"}}, Data: map[string]string{}}
+	pool := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: suppliedPool, Namespace: winc.WMCONamespace, UID: "pool", ResourceVersion: "1", Annotations: map[string]string{"unrelated": "keep"}}, Data: map[string]string{}}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: suppliedInstances, Namespace: winc.WMCONamespace, UID: "instances", ResourceVersion: "1", Labels: map[string]string{"unrelated": "keep"}, Annotations: map[string]string{"unrelated": "keep"}}, Data: map[string]string{}}
 	for i, address := range addresses {
 		disposable := "false"
 		if i == 2 {
@@ -125,10 +127,10 @@ func TestSuppliedBYOHRetryAdoptionRegistersWithoutInitialDeconfigure(t *testing.
 	f, client := lifecycleFixture(t)
 	ctx := context.Background()
 
-	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	cm, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	delete(cm.Data, f.address)
-	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, cm, metav1.UpdateOptions{})
+	updated, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, cm, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	f.instances = updated
 
@@ -191,9 +193,9 @@ func TestSuppliedBYOHRegistrationGuards(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f, client := lifecycleFixture(t)
 			ctx := context.Background()
-			cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+			cm, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 			require.NoError(t, err)
-			pool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+			pool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 			require.NoError(t, err)
 			switch mode {
 			case "pool-replaced":
@@ -230,9 +232,9 @@ func TestSuppliedBYOHRegistrationGuards(t *testing.T) {
 				}, metav1.CreateOptions{})
 				require.NoError(t, err)
 			}
-			_, err = f.core.ConfigMaps(wmcoNamespace).Update(ctx, cm, metav1.UpdateOptions{})
+			_, err = f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, cm, metav1.UpdateOptions{})
 			require.NoError(t, err)
-			_, err = f.core.ConfigMaps(wmcoNamespace).Update(ctx, pool, metav1.UpdateOptions{})
+			_, err = f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, pool, metav1.UpdateOptions{})
 			require.NoError(t, err)
 			writes, failRead := 0, false
 			client.PrependReactor("get", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) {
@@ -249,7 +251,7 @@ func TestSuppliedBYOHRegistrationGuards(t *testing.T) {
 				}
 				if mode == "lost-response" || mode == "lost-readback" {
 					wanted := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
-					if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), wanted, wmcoNamespace); err != nil {
+					if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), wanted, winc.WMCONamespace); err != nil {
 						t.Fatal(err)
 					}
 					failRead = true
@@ -269,7 +271,7 @@ func TestSuppliedBYOHRegistrationGuards(t *testing.T) {
 			if writes != wantWrites {
 				t.Fatalf("unexpected mutation: %d", writes)
 			}
-			actual, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+			actual, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 			require.NoError(t, err)
 			if actual.UID != cm.UID || !maps.Equal(actual.Labels, cm.Labels) || actual.Annotations["unrelated"] != "keep" || actual.Data["192.0.2.2"] != cm.Data["192.0.2.2"] {
 				t.Fatal("unrelated state changed")
@@ -316,9 +318,9 @@ func TestSuppliedBYOHCompleteLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	cm, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
-	pool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	pool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	require.NoError(t, err)
 	if cm.UID != "instances" || len(cm.Data) != 2 || cm.Data[f.address] != "" || !maps.Equal(pool.Data, originalPool.Data) {
 		t.Fatal("unrelated registrations or reservation changed")
@@ -353,11 +355,11 @@ func TestSuppliedBYOHCleanupResumesAfterDeconfiguration(t *testing.T) {
 	f.cleanupDeconfigured = true
 	f.node = nil
 
-	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	instances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	delete(instances.Data, f.address)
 	instances.Annotations[lifecycleOwner] = f.owner
-	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	updated, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, instances, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	f.instances = updated
 
@@ -376,9 +378,9 @@ func TestSuppliedBYOHCleanupResumesAfterDeconfiguration(t *testing.T) {
 	}
 	require.NoError(t, f.cleanup(ctx))
 
-	currentInstances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	currentInstances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
-	currentPool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	currentPool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	require.NoError(t, err)
 	if currentInstances.Annotations[lifecycleOwner] != "" || currentPool.Annotations[lifecycleOwner] != "" {
 		t.Fatal("cleanup retry did not release ownership")
@@ -402,9 +404,9 @@ func TestSuppliedBYOHCleanupRetainsOwnershipWhenNodeDoesNotDisappear(t *testing.
 	if err := f.cleanup(ctx); err == nil {
 		t.Fatal("cleanup unexpectedly succeeded while the Node remained")
 	}
-	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(context.Background(), suppliedInstances, metav1.GetOptions{})
+	instances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(context.Background(), suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
-	pool, err := f.core.ConfigMaps(wmcoNamespace).Get(context.Background(), suppliedPool, metav1.GetOptions{})
+	pool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(context.Background(), suppliedPool, metav1.GetOptions{})
 	require.NoError(t, err)
 	if instances.Annotations[lifecycleOwner] != f.owner || pool.Annotations[lifecycleOwner] != f.owner {
 		t.Fatal("ownership was released before Node disappearance was confirmed")
@@ -429,47 +431,47 @@ func TestSuppliedBYOHCleanupContract(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f, client := lifecycleFixture(t)
 			ctx := context.Background()
-			instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+			instances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			delete(instances.Data, f.address)
 			instances.Annotations[lifecycleOwner] = f.owner
-			if _, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{}); err != nil {
+			if _, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, instances, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			f.instances = instances
-			pool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+			pool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			pool.Annotations[lifecycleOwner] = f.owner
-			if _, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, pool, metav1.UpdateOptions{}); err != nil {
+			if _, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, pool, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			switch mode {
 			case "pool-replaced":
 				replaced := pool.DeepCopy()
 				replaced.UID = "replacement"
-				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), replaced, wmcoNamespace); err != nil {
+				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), replaced, winc.WMCONamespace); err != nil {
 					t.Fatal(err)
 				}
 			case "instances-owner-changed":
 				changed := instances.DeepCopy()
 				changed.Annotations[lifecycleOwner] = "foreign"
-				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), changed, wmcoNamespace); err != nil {
+				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), changed, winc.WMCONamespace); err != nil {
 					t.Fatal(err)
 				}
 			case "pool-owner-changed":
 				changed := pool.DeepCopy()
 				changed.Annotations[lifecycleOwner] = "foreign"
-				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), changed, wmcoNamespace); err != nil {
+				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), changed, winc.WMCONamespace); err != nil {
 					t.Fatal(err)
 				}
 			case "registration-restored":
 				restored := instances.DeepCopy()
 				restored.Data[f.address] = "username=" + f.username
-				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), restored, wmcoNamespace); err != nil {
+				if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), restored, winc.WMCONamespace); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -480,11 +482,11 @@ func TestSuppliedBYOHCleanupContract(t *testing.T) {
 			if mode != "success" {
 				return
 			}
-			currentInstances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+			currentInstances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			currentPool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+			currentPool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -513,11 +515,11 @@ func TestSuppliedBYOHDeconfigureResumesAfterRegistrationRemoved(t *testing.T) {
 
 	// Simulate an earlier attempt that removed the registration and then failed while
 	// waiting for WMCO to delete the Node. The host is already deconfigured at this point.
-	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	instances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	delete(instances.Data, f.address)
 	instances.Annotations[lifecycleOwner] = f.owner
-	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	updated, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, instances, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	f.instances = updated
 
@@ -540,7 +542,7 @@ func TestSuppliedBYOHDeconfigureRequiresConfiguredHostBeforeRemoval(t *testing.T
 	}
 
 	require.Error(t, f.deconfigure(context.Background()))
-	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(context.Background(), suppliedInstances, metav1.GetOptions{})
+	cm, err := f.core.ConfigMaps(winc.WMCONamespace).Get(context.Background(), suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	if cm.Data[f.address] == "" {
 		t.Fatal("registration removed before the host was confirmed configured")
@@ -557,11 +559,11 @@ func TestSuppliedBYOHRegistrationPresent(t *testing.T) {
 		t.Fatal("registered host was reported as absent")
 	}
 
-	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	instances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	delete(instances.Data, f.address)
 	instances.Annotations[lifecycleOwner] = f.owner
-	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	updated, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, instances, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	f.instances = updated
 
@@ -572,7 +574,7 @@ func TestSuppliedBYOHRegistrationPresent(t *testing.T) {
 	}
 
 	updated.Annotations[lifecycleOwner] = "foreign"
-	if _, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+	if _, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.registrationPresent(ctx); err == nil {
@@ -727,9 +729,9 @@ func TestSuppliedBYOHAdoptionTransfersInstancesOwnership(t *testing.T) {
 
 	// Model a retained reservation from a previous attempt of this job while the
 	// host is still registered: both ConfigMaps carry that attempt's owner.
-	pool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	pool, err := client.CoreV1().ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	require.NoError(t, err)
-	instances, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	instances, err := client.CoreV1().ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	address := "192.0.2.3"
 	previous := jobID + ":earlier-attempt"
@@ -737,9 +739,9 @@ func TestSuppliedBYOHAdoptionTransfersInstancesOwnership(t *testing.T) {
 	instances.Annotations[lifecycleOwner] = previous
 	pool.Data[address] = strings.Replace(pool.Data[address], "status: available", "status: allocated", 1)
 	pool.Data[address] = strings.Replace(pool.Data[address], "test-id: ", "test-id: "+previous, 1)
-	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, pool, metav1.UpdateOptions{})
+	_, err = client.CoreV1().ConfigMaps(winc.WMCONamespace).Update(ctx, pool, metav1.UpdateOptions{})
 	require.NoError(t, err)
-	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	_, err = client.CoreV1().ConfigMaps(winc.WMCONamespace).Update(ctx, instances, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
 	f, err := newSuppliedBYOHLifecycle(ctx, client.CoreV1())
@@ -758,7 +760,7 @@ func TestSuppliedBYOHAdoptionTransfersInstancesOwnership(t *testing.T) {
 	// The handoff is only complete when the adopted lifecycle can actually withdraw
 	// the registration the previous attempt left behind.
 	require.NoError(t, f.deconfigure(ctx))
-	after, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	after, err := client.CoreV1().ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Empty(t, after.Data[address], "deconfigure must withdraw the adopted registration")
 	require.Equal(t, f.owner, after.Annotations[lifecycleOwner],
@@ -772,11 +774,11 @@ func TestSuppliedBYOHCleanupRetainsReservationWhenVerificationFailed(t *testing.
 	f.cleanupDeconfigured = true
 	// Mirror the deconfigured state: the registration is withdrawn and ownership is
 	// in place; only the post-deconfiguration cleanup verification failed.
-	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	instances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	delete(instances.Data, f.address)
 	instances.Annotations[lifecycleOwner] = f.owner
-	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	updated, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, instances, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	f.instances = updated
 
@@ -785,11 +787,11 @@ func TestSuppliedBYOHCleanupRetainsReservationWhenVerificationFailed(t *testing.
 
 	// The reservation survives a verification failure: both ownership annotations
 	// stay so Terraform teardown owns the unproven-clean host.
-	currentInstances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	currentInstances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, f.owner, currentInstances.Annotations[lifecycleOwner],
 		"ownership must be retained when cleanup verification failed")
-	currentPool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	currentPool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Equal(t, f.owner, currentPool.Annotations[lifecycleOwner],
 		"the pool claim must be retained when cleanup verification failed")
@@ -797,7 +799,7 @@ func TestSuppliedBYOHCleanupRetainsReservationWhenVerificationFailed(t *testing.
 	// Clearing retention releases normally, so a verified host is never stranded.
 	f.retainReservation = false
 	require.NoError(t, f.cleanup(ctx))
-	released, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	released, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.Empty(t, released.Annotations[lifecycleOwner],
 		"clearing retention must release ownership normally")
@@ -811,18 +813,18 @@ func TestSuppliedBYOHAdoptionTransferConflictNamesFailingGuard(t *testing.T) {
 
 	// A previous attempt of this job holds the reservation with its registration
 	// still live, exactly like the successful-transfer test.
-	pool, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	pool, err := client.CoreV1().ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	require.NoError(t, err)
-	instances, err := client.CoreV1().ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	instances, err := client.CoreV1().ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	require.NoError(t, err)
 	previous := jobID + ":earlier-attempt"
 	pool.Annotations[lifecycleOwner] = previous
 	instances.Annotations[lifecycleOwner] = previous
 	pool.Data[fAddressFixture(t, pool)] = strings.Replace(pool.Data[fAddressFixture(t, pool)], "status: available", "status: allocated", 1)
 	pool.Data[fAddressFixture(t, pool)] = strings.Replace(pool.Data[fAddressFixture(t, pool)], "test-id: ", "test-id: "+previous, 1)
-	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, pool, metav1.UpdateOptions{})
+	_, err = client.CoreV1().ConfigMaps(winc.WMCONamespace).Update(ctx, pool, metav1.UpdateOptions{})
 	require.NoError(t, err)
-	_, err = client.CoreV1().ConfigMaps(wmcoNamespace).Update(ctx, instances, metav1.UpdateOptions{})
+	_, err = client.CoreV1().ConfigMaps(winc.WMCONamespace).Update(ctx, instances, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
 	// The instances update succeeds but a concurrent change rides along: the update
@@ -835,7 +837,7 @@ func TestSuppliedBYOHAdoptionTransferConflictNamesFailingGuard(t *testing.T) {
 		}
 		mutated := incoming.DeepCopy()
 		mutated.Data["192.0.2.2"] = "username=meddler"
-		if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), mutated, wmcoNamespace); err != nil {
+		if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), mutated, winc.WMCONamespace); err != nil {
 			t.Fatal(err)
 		}
 		return true, mutated, nil

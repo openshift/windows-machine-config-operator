@@ -26,6 +26,11 @@ import (
 	framework "k8s.io/kubernetes/test/e2e/framework"
 
 	_ "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
+	_ "github.com/openshift/windows-machine-config-operator/ote/test/e2e/byoh"
+	_ "github.com/openshift/windows-machine-config-operator/ote/test/e2e/olm"
+	_ "github.com/openshift/windows-machine-config-operator/ote/test/e2e/proxy"
+	_ "github.com/openshift/windows-machine-config-operator/ote/test/e2e/storage"
+	_ "github.com/openshift/windows-machine-config-operator/ote/test/e2e/tls"
 )
 
 const tlsAdherenceResourcePool = "wmco-tls-adherence"

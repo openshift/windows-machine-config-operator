@@ -1,6 +1,10 @@
-package winc
+package proxy
 
-import "testing"
+import (
+	"testing"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
+)
 
 func TestRedactProxyURL(t *testing.T) {
 	tests := []struct {
@@ -17,8 +21,8 @@ func TestRedactProxyURL(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := redactProxyURL(test.in); got != test.want {
-				t.Fatalf("redactProxyURL(%q) = %q, want %q", test.in, got, test.want)
+			if got := winc.RedactProxyURL(test.in); got != test.want {
+				t.Fatalf("RedactProxyURL(%q) = %q, want %q", test.in, got, test.want)
 			}
 		})
 	}

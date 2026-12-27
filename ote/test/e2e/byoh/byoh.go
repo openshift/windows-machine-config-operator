@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"context"
@@ -13,6 +13,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
@@ -268,17 +270,17 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.By("Run a Windows workload on the DNS-registered worker")
 			namespace := "winc-42496"
 			deploymentName := "win-webserver"
-			defer deleteProject(oc, namespace)
-			createProject(oc, namespace)
-			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
+			defer winc.DeleteProject(oc, namespace)
+			winc.CreateProject(oc, namespace)
+			manifest := winc.GenerateWindowsWebServerYAML(winc.WindowsWebServerConfig{
 				Name:         deploymentName,
 				Namespace:    namespace,
-				Image:        windowsDebugImage,
+				Image:        winc.WindowsDebugImage,
 				Replicas:     1,
 				NodeSelector: "kubernetes.io/hostname: " + lifecycle.node.Name,
 			})
-			o.Expect(createResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
-			o.Expect(waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)).To(o.Succeed(), "the Windows workload did not become ready")
+			o.Expect(winc.CreateResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
+			o.Expect(winc.WaitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)).To(o.Succeed(), "the Windows workload did not become ready")
 			pods, err := oc.AdminKubeClient().CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + deploymentName})
 			o.Expect(err).NotTo(o.HaveOccurred(), "failed to list the Windows workload pods")
 			placed, podIP := false, ""
@@ -296,7 +298,7 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			o.Expect(page).To(o.ContainSubstring("Windows Container Web Server"), "the Windows workload did not serve its page")
 
 			g.By("Remove the workload and deconfigure the DNS registration")
-			deleteProject(oc, namespace)
+			winc.DeleteProject(oc, namespace)
 			o.Expect(lifecycle.deconfigureKey(ctx, dnsName)).To(o.Succeed(), "failed to deconfigure the DNS registration")
 			lifecycle.cleanupDeconfigured = true
 			if err := waitBYOHDeconfigured(ctx, lifecycle); err != nil {
@@ -421,17 +423,17 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.By("Run a Windows workload on the single worker")
 			namespace := "winc-42516"
 			deploymentName := "win-webserver"
-			defer deleteProject(oc, namespace)
-			createProject(oc, namespace)
-			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
+			defer winc.DeleteProject(oc, namespace)
+			winc.CreateProject(oc, namespace)
+			manifest := winc.GenerateWindowsWebServerYAML(winc.WindowsWebServerConfig{
 				Name:         deploymentName,
 				Namespace:    namespace,
-				Image:        windowsDebugImage,
+				Image:        winc.WindowsDebugImage,
 				Replicas:     1,
 				NodeSelector: "kubernetes.io/hostname: " + lifecycle.node.Name,
 			})
-			o.Expect(createResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
-			o.Expect(waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)).To(o.Succeed(), "the Windows workload did not become ready")
+			o.Expect(winc.CreateResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
+			o.Expect(winc.WaitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)).To(o.Succeed(), "the Windows workload did not become ready")
 			pods, err := oc.AdminKubeClient().CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + deploymentName})
 			o.Expect(err).NotTo(o.HaveOccurred(), "failed to list the Windows workload pods")
 			placed, podIP := false, ""
@@ -452,7 +454,7 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			// The workload must be gone before any withdrawal: the registration
 			// writes run the workload guard, and the bound webserver pod would
 			// refuse them on the spec's own success path.
-			deleteProject(oc, namespace)
+			winc.DeleteProject(oc, namespace)
 			o.Expect(lifecycle.withdrawRegistrationSilent(ctx, lifecycle.address)).To(o.Succeed(), "failed to withdraw the pool-address registration")
 			// The Node must keep its identity across a bounded window, not a
 			// single read: WMCO reacts to the windows-instances change
@@ -528,17 +530,17 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			g.By("Run a Windows workload on the host")
 			namespace := "winc-91270"
 			deploymentName := "win-webserver"
-			defer deleteProject(oc, namespace)
-			createProject(oc, namespace)
-			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
+			defer winc.DeleteProject(oc, namespace)
+			winc.CreateProject(oc, namespace)
+			manifest := winc.GenerateWindowsWebServerYAML(winc.WindowsWebServerConfig{
 				Name:         deploymentName,
 				Namespace:    namespace,
-				Image:        windowsDebugImage,
+				Image:        winc.WindowsDebugImage,
 				Replicas:     1,
 				NodeSelector: "kubernetes.io/hostname: " + lifecycle.node.Name,
 			})
-			o.Expect(createResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
-			podIP := workloadPodIP(oc, ctx, namespace, deploymentName, lifecycle.node.Name)
+			o.Expect(winc.CreateResourceFromString(oc, namespace, manifest)).To(o.Succeed(), "failed to create the Windows workload")
+			podIP := winc.WorkloadPodIP(oc, ctx, namespace, deploymentName, lifecycle.node.Name)
 			_, err = waitForWorkloadPage(oc, podIP)
 			o.Expect(err).NotTo(o.HaveOccurred(), "the Windows workload did not serve its page before the reconfiguration")
 
@@ -550,13 +552,13 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 			o.Expect(err).NotTo(o.HaveOccurred(), "failed to corrupt the version annotation")
 
 			g.By("Wait for WMCO to complete the drain, reconfigure and uncordon cycle")
-			waitWMCOReconfigurationComplete(oc, lifecycle.node.Name, 15*time.Minute)
+			winc.WaitWMCOReconfigurationComplete(oc, lifecycle.node.Name, 15*time.Minute)
 
 			g.By("Verify the node contract WMCO reconciled and that the workload survived")
 			reconfigured, err := oc.AdminKubeClient().CoreV1().Nodes().Get(ctx, lifecycle.node.Name, metav1.GetOptions{})
 			o.Expect(err).NotTo(o.HaveOccurred(), "failed to re-read the reconfigured Node")
 			o.Expect(reconfigured.UID).To(o.Equal(nodeUID), "the Node object must survive the upgrade cycle")
-			o.Expect(reconfigured.Labels).To(o.HaveKey(workerRoleLabel), "the worker role label did not survive the upgrade cycle")
+			o.Expect(reconfigured.Labels).To(o.HaveKey(winc.WorkerRoleLabel), "the worker role label did not survive the upgrade cycle")
 			o.Expect(reconfigured.Annotations).To(o.HaveKey("k8s.ovn.org/hybrid-overlay-node-subnet"),
 				"the hybrid overlay subnet annotation did not survive the upgrade cycle")
 			o.Expect(reconfigured.Annotations).To(o.HaveKey("k8s.ovn.org/hybrid-overlay-distributed-router-gateway-mac"),
@@ -567,14 +569,14 @@ var _ = g.Describe("[sig-windows] Provisioner-supplied BYOH lifecycle", func() {
 				"the username annotation did not survive the upgrade cycle")
 			o.Expect(reconfigured.Annotations[wmcoVersion]).To(o.Equal(reconfigured.Annotations[wmcoDesiredVersion]),
 				"the version annotations did not converge")
-			o.Expect(waitForDeploymentReady(oc, deploymentName, namespace, 10*time.Minute)).To(o.Succeed(),
+			o.Expect(winc.WaitForDeploymentReady(oc, deploymentName, namespace, 10*time.Minute)).To(o.Succeed(),
 				"the Windows workload did not survive the upgrade cycle")
-			podIP = workloadPodIP(oc, ctx, namespace, deploymentName, lifecycle.node.Name)
+			podIP = winc.WorkloadPodIP(oc, ctx, namespace, deploymentName, lifecycle.node.Name)
 			_, err = waitForWorkloadPage(oc, podIP)
 			o.Expect(err).NotTo(o.HaveOccurred(), "the Windows workload did not serve its page after the upgrade cycle")
 
 			g.By("Release the reservation")
-			deleteProject(oc, namespace)
+			winc.DeleteProject(oc, namespace)
 			o.Expect(lifecycle.cleanup(ctx)).To(o.Succeed(), "failed to release the reservation")
 		})
 })

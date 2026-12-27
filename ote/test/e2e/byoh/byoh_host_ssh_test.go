@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"context"
@@ -13,12 +13,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 func relayNode(name string, ready, schedulable, worker bool) *corev1.Node {
 	labels := map[string]string{"kubernetes.io/os": "linux"}
 	if worker {
-		labels[workerRoleLabel] = ""
+		labels[winc.WorkerRoleLabel] = ""
 	}
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
@@ -38,7 +40,7 @@ func TestSSHRelayNodeRequiresReadySchedulableWorker(t *testing.T) {
 	// relay must never run on a Windows node, and the no-candidate case fails if
 	// the os=linux exclusion regresses because this node would then be chosen.
 	windowsNode := relayNode("win-node", true, true, true)
-	windowsNode.Labels = map[string]string{"kubernetes.io/os": "windows", workerRoleLabel: ""}
+	windowsNode.Labels = map[string]string{"kubernetes.io/os": "windows", winc.WorkerRoleLabel: ""}
 
 	for _, tc := range []struct {
 		name    string
@@ -84,7 +86,7 @@ func TestNewSSHRelayPodSpec(t *testing.T) {
 	t.Parallel()
 	pod := newSSHRelayPod("byoh-ssh-relay-1", "relay-node", "Administrator", "10.0.61.1", "ZABjAGY=")
 	require.Equal(t, "byoh-ssh-relay-1", pod.Name)
-	require.Equal(t, wmcoNamespace, pod.Namespace)
+	require.Equal(t, winc.WMCONamespace, pod.Namespace)
 	require.Equal(t, "relay-node", pod.Spec.NodeName)
 	require.Equal(t, corev1.RestartPolicyNever, pod.Spec.RestartPolicy)
 	require.False(t, *pod.Spec.AutomountServiceAccountToken)

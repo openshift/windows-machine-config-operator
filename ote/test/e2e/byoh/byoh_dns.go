@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"context"
@@ -14,6 +14,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 // lifecycleDNSAlias is the trusted record of the reserved host's DNS alias, carried
@@ -125,7 +127,7 @@ func (f *suppliedBYOHLifecycle) persistDNSAlias(ctx context.Context, dnsName str
 		marked.Annotations = map[string]string{}
 	}
 	marked.Annotations[lifecycleDNSAlias] = dnsName
-	updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, marked, metav1.UpdateOptions{})
+	updated, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, marked, metav1.UpdateOptions{})
 	if err != nil {
 		return err
 	}
@@ -188,7 +190,7 @@ func workloadPageCurlArgs(podIP string) []string {
 func waitForWorkloadPage(oc *exutil.CLI, podIP string) (string, error) {
 	var page string
 	err := wait.PollUntilContextTimeout(context.Background(), 5*time.Second, 2*time.Minute, true, func(context.Context) (bool, error) {
-		out, curlErr := execInPod(oc, wmcoNamespace, wmcoDeployment, workloadPageCurlArgs(podIP)...)
+		out, curlErr := winc.ExecInPod(oc, winc.WMCONamespace, winc.WMCODeployment, workloadPageCurlArgs(podIP)...)
 		if curlErr != nil || !strings.Contains(out, "Windows Container Web Server") {
 			return false, nil
 		}
@@ -264,7 +266,7 @@ func (f *suppliedBYOHLifecycle) assertDNSNodeIsSelectedHost(node *corev1.Node, d
 		return fmt.Errorf("Node %s does not publish the reserved address %s as its InternalIP: the DNS registration resolved to a different host", node.Name, f.address)
 	}
 	// The case expects the worker role to be applied to the DNS-registered Node.
-	if _, worker := node.Labels[workerRoleLabel]; !worker {
+	if _, worker := node.Labels[winc.WorkerRoleLabel]; !worker {
 		return fmt.Errorf("Node %s does not carry the worker role label", node.Name)
 	}
 	return nil

@@ -1,14 +1,9 @@
-package winc
+package byoh
 
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +12,6 @@ import (
 
 	"golang.org/x/crypto/openpgp"
 	"golang.org/x/crypto/openpgp/armor"
-	"golang.org/x/crypto/ssh"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -28,6 +22,8 @@ import (
 	appsv1client "k8s.io/client-go/kubernetes/typed/apps/v1"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 const (
@@ -73,7 +69,7 @@ func (r *byohKeyRotation) dispose() {
 
 func newBYOHKeyRotation(ctx context.Context, core corev1client.CoreV1Interface, apps appsv1client.AppsV1Interface,
 	dyn dynamic.Interface, lifecycle *suppliedBYOHLifecycle) (*byohKeyRotation, error) {
-	secret, err := core.Secrets(wmcoNamespace).Get(ctx, privateKeySecret, metav1.GetOptions{})
+	secret, err := core.Secrets(winc.WMCONamespace).Get(ctx, privateKeySecret, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", privateKeySecret, err)
 	}
@@ -81,7 +77,7 @@ func newBYOHKeyRotation(ctx context.Context, core corev1client.CoreV1Interface, 
 	if secret.UID == "" || len(original) == 0 {
 		return nil, fmt.Errorf("%s has no UID or no %s data", privateKeySecret, privateKeySecretKey)
 	}
-	replacement, err := newRSAPrivateKeyPEM()
+	replacement, err := winc.NewRSAPrivateKeyPEM()
 	if err != nil {
 		return nil, err
 	}
@@ -91,33 +87,6 @@ func newBYOHKeyRotation(ctx context.Context, core corev1client.CoreV1Interface, 
 	}
 	r.registrations = r.registeredUsernames
 	return r, nil
-}
-
-// newRSAPrivateKeyPEM returns a PEM-encoded 2048-bit RSA key in the format WMCO accepts.
-func newRSAPrivateKeyPEM() ([]byte, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return nil, fmt.Errorf("generate RSA private key: %w", err)
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), nil
-}
-
-// authorizedKeyFromPrivateKey returns the single-line authorized_keys entry for a private key.
-func authorizedKeyFromPrivateKey(privateKey []byte) (string, error) {
-	signer, err := ssh.ParsePrivateKey(privateKey)
-	if err != nil {
-		return "", fmt.Errorf("parse private key: %w", err)
-	}
-	return strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(signer.PublicKey())), "\n"), nil
-}
-
-// publicKeyHashFromPrivateKeyBytes returns the value WMCO places in the public key hash node annotation.
-func publicKeyHashFromPrivateKeyBytes(privateKey []byte) (string, error) {
-	authorizedKey, err := authorizedKeyFromPrivateKey(privateKey)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(authorizedKey))), nil
 }
 
 // secretEqual compares key material without leaking the first differing byte.
@@ -187,7 +156,7 @@ func machineBackedWindowsNodes(nodes []corev1.Node) []string {
 // byohNodesKeyMismatches returns a description of every BYOH Node whose public key hash or username annotation does
 // not match the given private key. usernames maps registered addresses to their expected usernames.
 func byohNodesKeyMismatches(nodes []corev1.Node, privateKey []byte, usernames map[string]string) ([]string, error) {
-	hash, err := publicKeyHashFromPrivateKeyBytes(privateKey)
+	hash, err := winc.PublicKeyHashFromPrivateKeyBytes(privateKey)
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +175,7 @@ func byohNodesKeyMismatches(nodes []corev1.Node, privateKey []byte, usernames ma
 		switch {
 		case expected == "":
 			mismatches = append(mismatches, node.Name+": no matching windows-instances registration")
-		case node.Annotations[pubKeyHashAnno] != hash:
+		case node.Annotations[winc.PubKeyHashAnno] != hash:
 			mismatches = append(mismatches, node.Name+": public key hash does not match")
 		default:
 			username, err := decryptUsernameAnnotation(node.Annotations[usernameAnno], privateKey)
@@ -252,7 +221,7 @@ func upgradeableConditionStatus(obj *unstructured.Unstructured) (string, string,
 }
 
 func operatorUpgradeable(ctx context.Context, apps appsv1client.AppsV1Interface, dyn dynamic.Interface) (string, string, error) {
-	deployment, err := apps.Deployments(wmcoNamespace).Get(ctx, wmcoDeploymentName, metav1.GetOptions{})
+	deployment, err := apps.Deployments(winc.WMCONamespace).Get(ctx, winc.WMCODeploymentName, metav1.GetOptions{})
 	if err != nil {
 		return "", "", fmt.Errorf("read WMCO deployment: %w", err)
 	}
@@ -267,7 +236,7 @@ func operatorUpgradeable(ctx context.Context, apps appsv1client.AppsV1Interface,
 	if name == "" {
 		return "", "", fmt.Errorf("WMCO deployment has no %s; OLM installation is required", operatorConditionEnv)
 	}
-	obj, err := dyn.Resource(operatorConditionsGVR).Namespace(wmcoNamespace).Get(ctx, name, metav1.GetOptions{})
+	obj, err := dyn.Resource(operatorConditionsGVR).Namespace(winc.WMCONamespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return "", "", fmt.Errorf("read OperatorCondition %s: %w", name, err)
 	}
@@ -275,7 +244,7 @@ func operatorUpgradeable(ctx context.Context, apps appsv1client.AppsV1Interface,
 }
 
 func (r *byohKeyRotation) registeredUsernames(ctx context.Context) (map[string]string, error) {
-	cm, err := r.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	cm, err := r.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +288,7 @@ func (r *byohKeyRotation) verifyPreconditions(ctx context.Context) error {
 
 // authorizeReplacement adds the replacement public key on the selected host only.
 func (r *byohKeyRotation) authorizeReplacement(ctx context.Context) error {
-	authorizedKey, err := authorizedKeyFromPrivateKey(r.replacement)
+	authorizedKey, err := winc.AuthorizedKeyFromPrivateKey(r.replacement)
 	if err != nil {
 		return err
 	}
@@ -334,7 +303,7 @@ func (r *byohKeyRotation) authorizeReplacement(ctx context.Context) error {
 }
 
 func (r *byohKeyRotation) setSecret(ctx context.Context, key []byte) error {
-	secret, err := r.core.Secrets(wmcoNamespace).Get(ctx, privateKeySecret, metav1.GetOptions{})
+	secret, err := r.core.Secrets(winc.WMCONamespace).Get(ctx, privateKeySecret, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -349,9 +318,9 @@ func (r *byohKeyRotation) setSecret(ctx context.Context, key []byte) error {
 	}
 	wanted := secret.DeepCopy()
 	wanted.Data[privateKeySecretKey] = bytes.Clone(key)
-	_, updateErr := r.core.Secrets(wmcoNamespace).Update(ctx, wanted, metav1.UpdateOptions{})
+	_, updateErr := r.core.Secrets(winc.WMCONamespace).Update(ctx, wanted, metav1.UpdateOptions{})
 	// Read back even an error: a lost response is not proof that the update did not happen.
-	current, readErr := r.core.Secrets(wmcoNamespace).Get(ctx, privateKeySecret, metav1.GetOptions{})
+	current, readErr := r.core.Secrets(winc.WMCONamespace).Get(ctx, privateKeySecret, metav1.GetOptions{})
 	if readErr == nil && current.UID == r.originalUID && secretEqual(current.Data[privateKeySecretKey], key) {
 		return nil
 	}
@@ -379,13 +348,13 @@ func (r *byohKeyRotation) waitForKey(ctx context.Context, key []byte, label stri
 		}
 		usernames, err := r.registrations(ctx)
 		if err != nil {
-			last = []string{"read registrations: " + safeKubernetesAPIError(err)}
+			last = []string{"read registrations: " + winc.SafeKubernetesAPIError(err)}
 			return false, nil
 		}
 		for confirm := 1; confirm <= 2; confirm++ {
 			nodes, err := r.core.Nodes().List(ctx, metav1.ListOptions{})
 			if err != nil {
-				last = []string{"list Nodes: " + safeKubernetesAPIError(err)}
+				last = []string{"list Nodes: " + winc.SafeKubernetesAPIError(err)}
 				return false, nil
 			}
 			if names := machineBackedWindowsNodes(nodes.Items); len(names) != 0 {

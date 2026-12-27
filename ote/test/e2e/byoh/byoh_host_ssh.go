@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"context"
@@ -15,6 +15,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 const (
@@ -67,7 +69,7 @@ func (f *suppliedBYOHLifecycle) checkHostDirect(ctx context.Context, script stri
 	}
 	podName := "byoh-ssh-relay-" + strings.ToLower(string(uuid.NewUUID()))
 	pod := newSSHRelayPod(podName, relayNode, f.username, f.address, encodePowerShellScript(script))
-	pods := f.core.Pods(wmcoNamespace)
+	pods := f.core.Pods(winc.WMCONamespace)
 	created, err := pods.Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
 		return "", fmt.Errorf("create ssh relay pod %s on %s: %w", podName, relayNode, err)
@@ -97,7 +99,7 @@ func (f *suppliedBYOHLifecycle) checkHostDirect(ctx context.Context, script stri
 // sshRelayNode picks a Ready, schedulable Linux worker node to originate the ssh
 // connection from. The list is sorted so the choice is deterministic.
 func sshRelayNode(ctx context.Context, nodes corev1client.NodeInterface) (string, error) {
-	list, err := nodes.List(ctx, metav1.ListOptions{LabelSelector: linuxNodeLabel})
+	list, err := nodes.List(ctx, metav1.ListOptions{LabelSelector: winc.LinuxNodeLabel})
 	if err != nil {
 		return "", fmt.Errorf("list linux nodes for the ssh relay: %w", err)
 	}
@@ -105,7 +107,7 @@ func sshRelayNode(ctx context.Context, nodes corev1client.NodeInterface) (string
 	// again on the returned items: a Windows node must never run the relay, and the
 	// unit tests can only prove that exclusion through this check because the fake
 	// client ignores selectors.
-	linuxOSLabel, linuxOSValue, _ := strings.Cut(linuxNodeLabel, "=")
+	linuxOSLabel, linuxOSValue, _ := strings.Cut(winc.LinuxNodeLabel, "=")
 	candidates := make([]string, 0, len(list.Items))
 	for _, node := range list.Items {
 		if node.Labels[linuxOSLabel] != linuxOSValue {
@@ -113,7 +115,7 @@ func sshRelayNode(ctx context.Context, nodes corev1client.NodeInterface) (string
 		}
 		// Kubernetes role labels conventionally carry an empty value, so presence is
 		// what identifies a worker, not a non-empty one.
-		if _, ok := node.Labels[workerRoleLabel]; !ok {
+		if _, ok := node.Labels[winc.WorkerRoleLabel]; !ok {
 			continue
 		}
 		if node.Spec.Unschedulable {
@@ -151,7 +153,7 @@ func newSSHRelayPod(podName, nodeName, username, address, encodedScript string) 
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
-			Namespace: wmcoNamespace,
+			Namespace: winc.WMCONamespace,
 			Labels:    map[string]string{"run": podName},
 		},
 		Spec: corev1.PodSpec{

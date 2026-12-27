@@ -33,7 +33,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 	g.BeforeEach(func() {
 		output, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("infrastructure", "cluster", "-o=jsonpath={.status.platformStatus.type}").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
-		iaasPlatform = strings.ToLower(output)
+		IaasPlatform = strings.ToLower(output)
 	})
 
 	// --- Migrated tests go below this line (added via Mode 2) ---
@@ -41,7 +41,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 	// author: sgao@redhat.com
 	g.It("Smokerun-Author:sgao-Critical-33612-Windows node basic check", func() {
 		g.By("Check Windows worker nodes run the same kubelet version as other Linux worker nodes")
-		linuxKubeletVersion, err := getKubeletVersionWithRetry(oc, linuxNodeLabel)
+		linuxKubeletVersion, err := getKubeletVersionWithRetry(oc, LinuxNodeLabel)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		windowsKubeletVersion, err := getKubeletVersionWithRetry(oc, windowsNodeLabel)
 		o.Expect(err).NotTo(o.HaveOccurred())
@@ -64,7 +64,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 
 		g.By("Check version annotation is applied to Windows nodes")
 		// Note: Case 33536 also is covered
-		windowsHostName := getWindowsHostNames(oc)
+		windowsHostName := GetWindowsHostNames(oc)
 		for _, host := range windowsHostName {
 			retcode, err := checkVersionAnnotationReady(oc, host)
 			o.Expect(err).NotTo(o.HaveOccurred())
@@ -105,7 +105,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		}
 		for _, checkFolder := range checkFolders {
 			g.By("Check required files in" + checkFolder.folder)
-			command := []string{"exec", "-n", wmcoNamespace, wmcoDeployment, "--", "ls", checkFolder.folder}
+			command := []string{"exec", "-n", WMCONamespace, WMCODeployment, "--", "ls", checkFolder.folder}
 			msg, err := oc.AsAdmin().WithoutNamespace().Run(command...).Args().Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			actual := strings.ReplaceAll(msg, "\n", " ")
@@ -192,14 +192,14 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 
 	// author: sgao@redhat.com
 	g.It("Author:sgao-Smokerun-Low-32554-wmco run in a pod with HostNetwork", func() {
-		winInternalIPs := getWindowsInternalIPs(oc)
+		winInternalIPs := GetWindowsInternalIPs(oc)
 		if len(winInternalIPs) == 0 {
 			e2e.Failf("No Windows nodes with InternalIP found")
 		}
 		curlDest := net.JoinHostPort(winInternalIPs[0], "22")
-		msg, err := execInPod(oc, wmcoNamespace, wmcoDeployment, "curl", "--http0.9", curlDest)
+		msg, err := ExecInPod(oc, WMCONamespace, WMCODeployment, "curl", "--http0.9", curlDest)
 		if err != nil {
-			e2e.Logf("execInPod error (may be expected for SSH banner): %v", err)
+			e2e.Logf("ExecInPod error (may be expected for SSH banner): %v", err)
 		}
 		if !strings.Contains(msg, "SSH-2.0-OpenSSH") {
 			e2e.Failf("Failed to check WMCO run in a pod with HostNetwork: %s", msg)
@@ -217,7 +217,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		e2e.Logf("Golang version is: %s", s)
 		e2e.Logf("Golang version truncated is: %s", tVersion)
 		g.By("Compare fetched version with WMCO log version")
-		msg, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args(wmcoDeployment, "-n", wmcoNamespace).Output()
+		msg, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args(WMCODeployment, "-n", WMCONamespace).Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
 		if !strings.Contains(msg, tVersion) {
 			e2e.Failf("Golang version mismatch: expected WMCO logs to contain %s", tVersion)
@@ -233,7 +233,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 
 		g.By("Set log rotation env vars on WMCO deployment")
 		err = oc.AsAdmin().WithoutNamespace().Run("set").Args(
-			"env", wmcoDeployment, "-n", wmcoNamespace,
+			"env", WMCODeployment, "-n", WMCONamespace,
 			"SERVICES_LOG_FILE_SIZE=1M",
 			"SERVICES_LOG_FILE_AGE=168h",
 			"SERVICES_LOG_FLUSH_INTERVAL=5s").Execute()
@@ -242,18 +242,18 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		defer func() {
 			g.By("Cleanup: remove log rotation env vars from WMCO deployment")
 			cleanupErr := oc.AsAdmin().WithoutNamespace().Run("set").Args(
-				"env", wmcoDeployment, "-n", wmcoNamespace,
+				"env", WMCODeployment, "-n", WMCONamespace,
 				"SERVICES_LOG_FILE_SIZE-",
 				"SERVICES_LOG_FILE_AGE-",
 				"SERVICES_LOG_FLUSH_INTERVAL-").Execute()
 			o.Expect(cleanupErr).NotTo(o.HaveOccurred(), "failed to restore WMCO deployment configuration")
-			waitWindowsNodesReady(oc, expectedNodes, 15*time.Minute)
+			WaitWindowsNodesReady(oc, expectedNodes, 15*time.Minute)
 		}()
 
 		g.By("Wait for WMCO to reconcile and Windows nodes to be reconfigured")
-		err = waitForDeploymentReady(oc, wmcoDeploymentName, wmcoNamespace, 5*time.Minute)
+		err = WaitForDeploymentReady(oc, WMCODeploymentName, WMCONamespace, 5*time.Minute)
 		o.Expect(err).NotTo(o.HaveOccurred(), "WMCO deployment did not become ready after env var update")
-		waitWindowsNodesReady(oc, expectedNodes, 15*time.Minute)
+		WaitWindowsNodesReady(oc, expectedNodes, 15*time.Minute)
 
 		g.By("Wait for services ConfigMap to be updated with log rotation configuration")
 		err = wait.Poll(5*time.Second, 3*time.Minute, func() (bool, error) {
@@ -320,7 +320,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		g.By("Check NodeWithoutOVNKubeNodePodRunning alert ignore Windows nodes")
 		prometheusPod, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("pod", "-n", "openshift-monitoring", "-l=app.kubernetes.io/name=prometheus", "-o", "jsonpath={.items[0].metadata.name}").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
-		getAlertCMD, err := execInPod(oc, "openshift-monitoring", prometheusPod, "curl", "localhost:9090/api/v1/rules")
+		getAlertCMD, err := ExecInPod(oc, "openshift-monitoring", prometheusPod, "curl", "localhost:9090/api/v1/rules")
 		o.Expect(err).NotTo(o.HaveOccurred())
 		if !strings.Contains(string(getAlertCMD), "kube_node_labels{label_kubernetes_io_os=\\\"windows\\\"}") {
 			e2e.Failf("Failed to check NodeWithoutOVNKubeNodePodRunning alert ignore Windows nodes")
@@ -348,7 +348,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 
 		submoduleContainerdVersion := getValueFromText(body, "CONTAINERD_GIT_VERSION=")
 		o.Expect(submoduleContainerdVersion).NotTo(o.BeEmpty(), "CONTAINERD_GIT_VERSION not found in Makefile")
-		for _, winhost := range getWindowsHostNames(oc) {
+		for _, winhost := range GetWindowsHostNames(oc) {
 			if strings.Compare(submoduleContainerdVersion, getContainerdVersion(oc, winhost)) != 0 {
 				e2e.Failf("Containerd version mismatch expected %s actual %s", submoduleContainerdVersion, getContainerdVersion(oc, winhost))
 			}
@@ -360,19 +360,19 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		g.By("Verifying ServiceMonitor existence")
 		serviceMonitorName := "windows-exporter"
 
-		output, err := oc.AsAdmin().Run("get").Args("servicemonitor", serviceMonitorName, "-n", wmcoNamespace).Output()
+		output, err := oc.AsAdmin().Run("get").Args("servicemonitor", serviceMonitorName, "-n", WMCONamespace).Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(output).To(o.ContainSubstring(serviceMonitorName), fmt.Sprintf("ServiceMonitor %v not found", serviceMonitorName))
 
 		g.By("Verifying namespace selector configuration")
-		output, err = oc.AsAdmin().Run("get").Args("servicemonitor", serviceMonitorName, "-n", wmcoNamespace, "-o", "yaml").Output()
+		output, err = oc.AsAdmin().Run("get").Args("servicemonitor", serviceMonitorName, "-n", WMCONamespace, "-o", "yaml").Output()
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to get ServiceMonitor YAML configuration")
 		o.Expect(output).To(o.ContainSubstring("namespaceSelector:"), "Namespace selector not found in ServiceMonitor configuration")
 		o.Expect(output).To(o.ContainSubstring("matchNames:"), "matchNames field not found in namespace selector configuration")
 		o.Expect(output).To(o.ContainSubstring("- kube-system"), "kube-system namespace not found in matchNames list")
 
 		g.By("Verifying windows-exporter service port configuration")
-		svcOutput, err := oc.AsAdmin().Run("get").Args("svc", "windows-exporter", "-n", wmcoNamespace).Output()
+		svcOutput, err := oc.AsAdmin().Run("get").Args("svc", "windows-exporter", "-n", WMCONamespace).Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(svcOutput).To(o.ContainSubstring("9182/TCP"), "Service port 9182 not found")
 
@@ -380,14 +380,14 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 		waitUntilWMCOStatusChanged(oc, "metrics server", "")
 
 		g.By("Verifying HTTP is not allowed on metrics endpoint")
-		winInternalIPs := getWindowsInternalIPs(oc)
+		winInternalIPs := GetWindowsInternalIPs(oc)
 		if len(winInternalIPs) < 2 {
 			g.Skip("Need at least 2 Windows nodes to test cross-node HTTP rejection")
 		}
 		metricsURL := "http://" + net.JoinHostPort(winInternalIPs[1], "9182") + "/metrics"
-		msg, err := execInPod(oc, wmcoNamespace, wmcoDeployment, "curl", "-k", metricsURL)
+		msg, err := ExecInPod(oc, WMCONamespace, WMCODeployment, "curl", "-k", metricsURL)
 		if err != nil {
-			e2e.Logf("execInPod error (expected for HTTP-to-HTTPS rejection): %v", err)
+			e2e.Logf("ExecInPod error (expected for HTTP-to-HTTPS rejection): %v", err)
 		}
 		o.Expect(msg).To(o.ContainSubstring("Client sent an HTTP request to an HTTPS server"),
 			"Expected HTTP request to be rejected with HTTPS requirement message")
@@ -395,7 +395,7 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 
 	// author: rrasouli@redhat.com
 	g.It("Author:rrasouli-Smokerun-Medium-79251-Validate matching provider IDs between Windows nodes and machines", func() {
-		if isNone(oc) {
+		if IsNone(oc) {
 			g.Skip("Platform none does not support Machine API")
 		}
 		e2e.Logf("Fetching Windows Machines and Nodes provider IDs...")
@@ -448,8 +448,8 @@ var _ = g.Describe("[OTP][sig-windows] Windows_Containers", func() {
 	// author: rrasouli@redhat.com
 	g.It("Smokerun-Author:rrasouli-Medium-42204-Create Windows pod with a Projected Volume", func() {
 		namespace := "winc-42204"
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 		username, password := "admin", getRandomString(8)
 
 		g.By("Create username and password secrets")
@@ -489,9 +489,9 @@ spec:
     value: "Windows"
     effect: "NoSchedule"
   os:
-    name: windows`, windowsDebugImage)
+    name: windows`, WindowsDebugImage)
 
-		err = createResourceFromString(oc, namespace, podManifest)
+		err = CreateResourceFromString(oc, namespace, podManifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		g.By("Wait for pod to be Running")
@@ -519,8 +519,8 @@ spec:
 	// author: sgao@redhat.com
 	g.It("Smokerun-Author:sgao-Critical-25593-Prevent scheduling non Windows workloads on Windows nodes", func() {
 		namespace := "winc-25593"
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		g.By("Check Windows node have a taint 'os=Windows:NoSchedule'")
 		msg, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("nodes", "-l", windowsNodeLabel,
@@ -552,9 +552,9 @@ spec:
       nodeSelector:
         kubernetes.io/os: windows
       os:
-        name: windows`, windowsDebugImage)
+        name: windows`, WindowsDebugImage)
 
-		err = createResourceFromString(oc, namespace, deployManifest)
+		err = CreateResourceFromString(oc, namespace, deployManifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		pollErr := wait.Poll(10*time.Second, 60*time.Second, func() (bool, error) {
@@ -565,7 +565,7 @@ spec:
 		o.Expect(pollErr).NotTo(o.HaveOccurred(), "Deployment without tolerations should not land on Windows nodes")
 
 		g.By("Check none of core/optional operators/operands would land on Windows nodes")
-		for _, winHostName := range getWindowsHostNames(oc) {
+		for _, winHostName := range GetWindowsHostNames(oc) {
 			e2e.Logf("Check pods running on Windows node: %s", winHostName)
 			msg, _ = oc.AsAdmin().WithoutNamespace().Run("get").Args("pods", "--all-namespaces",
 				"-o=jsonpath={.items[*].metadata.namespace}", "-l=app=win-no-toleration",
@@ -585,7 +585,7 @@ spec:
 
 		g.By("Getting WMCO pods")
 		podList, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-			"pods", "-n", wmcoNamespace,
+			"pods", "-n", WMCONamespace,
 			"-l", "name=windows-machine-config-operator",
 			"-o=jsonpath={.items[*].metadata.name}").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
@@ -615,14 +615,14 @@ spec:
 
 		g.By("Checking WMCO deployment is ready")
 		readyReplicas, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-			"deployment", "windows-machine-config-operator", "-n", wmcoNamespace,
+			"deployment", "windows-machine-config-operator", "-n", WMCONamespace,
 			"-o=jsonpath={.status.readyReplicas}").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(readyReplicas).NotTo(o.BeEmpty(), "WMCO deployment has no ready replicas")
 
 		g.By("Getting WMCO pods")
 		podList, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-			"pods", "-n", wmcoNamespace,
+			"pods", "-n", WMCONamespace,
 			"-l", "name=windows-machine-config-operator",
 			"-o=jsonpath={.items[*].metadata.name}").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
@@ -685,7 +685,7 @@ spec:
 			// Platform none (BYOH) has no MachineSet to select from or to settle: the nodes are
 			// listed directly, and the MachineSet wait is replaced by a plain node-ready wait.
 			// The rest of the spec, including certificate rotation and cleanup, still runs.
-			// The decision uses the Windows Machines directly: isNone() treats a failed Machine
+			// The decision uses the Windows Machines directly: IsNone() treats a failed Machine
 			// query as "platform none" and would silently skip this disruptive spec on a
 			// transient API error.
 			winMachines, machinesErr := oc.AsAdmin().WithoutNamespace().Run("get").Args(
@@ -694,24 +694,24 @@ spec:
 			o.Expect(machinesErr).NotTo(o.HaveOccurred(), "Failed to query the Windows Machines")
 			var nodeNames []string
 			if strings.TrimSpace(winMachines) == "" {
-				nodeNames = getWindowsHostNames(oc)
+				nodeNames = GetWindowsHostNames(oc)
 				o.Expect(nodeNames).NotTo(o.BeEmpty(), "Test requires at least one Windows node")
 				expectedNodes := len(nodeNames)
-				defer waitWindowsNodesReady(oc, expectedNodes, 15*time.Minute)
+				defer WaitWindowsNodesReady(oc, expectedNodes, 15*time.Minute)
 			} else {
 				// Wait out any machine churn left by the previous disruptive spec before choosing
 				// targets: this spec asserts on every captured node for its whole runtime, and
 				// WMCO replaces Machines by deleting them.
-				zone := getAvailabilityZone(oc)
-				msName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
-				waitForWindowsMachineSetSettled(ctx, oc, msName, 20*time.Minute, 2*time.Minute)
+				zone := GetAvailabilityZone(oc)
+				msName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
+				WaitForWindowsMachineSetSettled(ctx, oc, msName, 20*time.Minute, 2*time.Minute)
 
 				listed, err := machineSetNodeNames(oc, msName)
 				o.Expect(err).NotTo(o.HaveOccurred(), "Failed to list the nodes of MachineSet %s", msName)
 				o.Expect(listed).NotTo(o.BeEmpty(), "Test requires at least one Windows node")
 				nodeNames = listed
 				expectedNodes := len(nodeNames)
-				defer waitForMachineSetNodesReady(oc, msName, expectedNodes, 15*time.Minute)
+				defer WaitForMachineSetNodesReady(oc, msName, expectedNodes, 15*time.Minute)
 			}
 
 			for _, nodeName := range nodeNames {
@@ -719,7 +719,7 @@ spec:
 				waitWindowsNodeReady(oc, nodeName, 15*time.Minute)
 
 				g.By("Verifying hybrid-overlay-node binary and CA certificate on host filesystem")
-				binaryCheck, err := runDebugNodePS(oc, nodeName, windowsDebugImage,
+				binaryCheck, err := runDebugNodePS(oc, nodeName, WindowsDebugImage,
 					`$bin = Test-Path 'C:\host\k\hybrid-overlay-node.exe'; `+
 						`$certs = Get-ChildItem 'C:\host\k' -Filter '*.crt' -ErrorAction SilentlyContinue; `+
 						`Write-Output "binary=$bin"; `+
@@ -731,7 +731,7 @@ spec:
 
 				g.By("Dumping hybrid-overlay log for analysis")
 				logPath := `C:\host\var\log\hybrid-overlay\hybrid-overlay.log`
-				logContent, err := runDebugNodePS(oc, nodeName, windowsDebugImage,
+				logContent, err := runDebugNodePS(oc, nodeName, WindowsDebugImage,
 					fmt.Sprintf("Get-Content -Raw -Path '%s' -ErrorAction SilentlyContinue", logPath))
 				o.Expect(err).NotTo(o.HaveOccurred(), "Failed to read log file content")
 				e2e.Logf("Successfully retrieved log content (%d characters)", len(logContent))
@@ -775,7 +775,7 @@ spec:
 				countCmd := fmt.Sprintf(
 					`(Get-ChildItem -Path '%s' -Filter '%s' -ErrorAction SilentlyContinue | Measure-Object).Count`,
 					certDir, certPattern)
-				countBefore, debugErr := runDebugNodePS(oc, nodeName, windowsDebugImage, countCmd)
+				countBefore, debugErr := runDebugNodePS(oc, nodeName, WindowsDebugImage, countCmd)
 				o.Expect(debugErr).NotTo(o.HaveOccurred(), "Failed to count existing cert files")
 				e2e.Logf("Existing ovnkube-client cert files before test: %s", strings.TrimSpace(countBefore))
 
@@ -789,7 +789,7 @@ spec:
 						`(Get-Item $f).LastWriteTime = $base.AddHours($i) }; `+
 						`(Get-ChildItem -Path '%s' -Filter '%s' | Measure-Object).Count`,
 					certDir, certDir, certPattern)
-				countAfterCreate, debugErr := runDebugNodePS(oc, nodeName, windowsDebugImage, createCmd)
+				countAfterCreate, debugErr := runDebugNodePS(oc, nodeName, WindowsDebugImage, createCmd)
 				o.Expect(debugErr).NotTo(o.HaveOccurred(), "Failed to create fake cert files")
 				e2e.Logf("Total cert files after creating fakes: %s", strings.TrimSpace(countAfterCreate))
 
@@ -824,12 +824,12 @@ spec:
 				o.Expect(cmErr).NotTo(o.HaveOccurred(), "Failed to find the windows-services ConfigMap")
 				o.Expect(servicesCM).NotTo(o.BeEmpty(), "Expected a windows-services ConfigMap")
 				_, annotateErr := oc.AsAdmin().WithoutNamespace().Run("annotate").Args("configmap", servicesCM,
-					"-n", wmcoNamespace, fmt.Sprintf("test.winc/reconcile=%d", time.Now().Unix()), "--overwrite").Output()
+					"-n", WMCONamespace, fmt.Sprintf("test.winc/reconcile=%d", time.Now().Unix()), "--overwrite").Output()
 				o.Expect(annotateErr).NotTo(o.HaveOccurred(), "Failed to trigger a WICD reconcile")
 
 				remainingCount := -1
 				pollErr := wait.Poll(15*time.Second, 5*time.Minute, func() (bool, error) {
-					out, err := runDebugNodePS(oc, nodeName, windowsDebugImage, countCmd)
+					out, err := runDebugNodePS(oc, nodeName, WindowsDebugImage, countCmd)
 					if err != nil {
 						e2e.Logf("Failed to count cert files after cleanup: %v", err)
 						return false, nil
@@ -851,11 +851,11 @@ spec:
 
 	// author: rrasouli@redhat.com
 	g.It("Author:rrasouli-Smokerun-Medium-88278-wmco reads certificates from controllerConfig instead of MachineConfig", func() {
-		winInternalIPs := getWindowsInternalIPs(oc)
+		winInternalIPs := GetWindowsInternalIPs(oc)
 		o.Expect(len(winInternalIPs)).To(o.BeNumerically(">", 0), "Test requires at least one Windows node")
 
 		g.By("Ensure Windows nodes are Ready before proceeding")
-		waitWindowsNodesReady(oc, len(winInternalIPs), 15*time.Minute)
+		WaitWindowsNodesReady(oc, len(winInternalIPs), 15*time.Minute)
 
 		g.By("Retrieve kubelet CA certificate from controllerConfig")
 		kubeletCAData, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
@@ -877,12 +877,12 @@ spec:
 			g.By(fmt.Sprintf("Verifying kubelet-ca.crt on Windows node %s", nodeName))
 
 			fileExistsCmd := fmt.Sprintf("Test-Path -Path '%s'", kubeletCertPath)
-			fileExists, err := runDebugNodePS(oc, nodeName, windowsDebugImage, fileExistsCmd)
+			fileExists, err := runDebugNodePS(oc, nodeName, WindowsDebugImage, fileExistsCmd)
 			o.Expect(err).NotTo(o.HaveOccurred(), "Failed to check if kubelet-ca.crt exists on %s", nodeName)
 			o.Expect(strings.TrimSpace(fileExists)).To(o.Equal("True"),
 				"kubelet-ca.crt should exist at %s on node %s", kubeletCertPath, nodeName)
 
-			certContent, err := runDebugNodePS(oc, nodeName, windowsDebugImage,
+			certContent, err := runDebugNodePS(oc, nodeName, WindowsDebugImage,
 				fmt.Sprintf("Get-Content -Raw -Path '%s'", kubeletCertPath))
 			o.Expect(err).NotTo(o.HaveOccurred(), "Failed to read kubelet-ca.crt from %s", nodeName)
 			o.Expect(certContent).NotTo(o.BeEmpty(), "Certificate content should not be empty on %s", nodeName)
@@ -908,10 +908,10 @@ spec:
 				nodeName := getNodeNameFromIP(oc, winhost)
 				g.By(fmt.Sprintf("Verifying cloud provider CA on Windows node %s", nodeName))
 
-				fileExists, err := runDebugNodePS(oc, nodeName, windowsDebugImage,
+				fileExists, err := runDebugNodePS(oc, nodeName, WindowsDebugImage,
 					fmt.Sprintf("Test-Path -Path '%s'", cloudCACertPath))
 				if err == nil && strings.TrimSpace(fileExists) == "True" {
-					certContent, err := runDebugNodePS(oc, nodeName, windowsDebugImage,
+					certContent, err := runDebugNodePS(oc, nodeName, WindowsDebugImage,
 						fmt.Sprintf("Get-Content -Raw -Path '%s'", cloudCACertPath))
 					o.Expect(err).NotTo(o.HaveOccurred(), "Failed to read cloud CA from %s", nodeName)
 					o.Expect(strings.TrimSpace(certContent)).To(o.ContainSubstring(strings.TrimSpace(cloudCAContent)),
@@ -946,7 +946,7 @@ spec:
 				g.By(fmt.Sprintf("Verifying additional trust bundle on Windows node %s", nodeName))
 
 				certCheckCmd := `(Get-ChildItem -Path Cert:\LocalMachine\Root | Measure-Object).Count`
-				certCount, err := runDebugNodePS(oc, nodeName, windowsDebugImage, certCheckCmd)
+				certCount, err := runDebugNodePS(oc, nodeName, WindowsDebugImage, certCheckCmd)
 				o.Expect(err).NotTo(o.HaveOccurred(), "Failed to query certificate store on %s", nodeName)
 				e2e.Logf("Node %s has %s certificates in LocalMachine\\Root store", nodeName, strings.TrimSpace(certCount))
 
@@ -959,7 +959,7 @@ spec:
 		}
 
 		g.By("Verify Windows nodes remain Ready and functional")
-		waitWindowsNodesReady(oc, len(winInternalIPs), 5*time.Minute)
+		WaitWindowsNodesReady(oc, len(winInternalIPs), 5*time.Minute)
 		e2e.Logf("All Windows nodes are Ready and using certificates from controllerConfig")
 	})
 
@@ -970,21 +970,21 @@ spec:
 
 		namespace := "winc-79100"
 		deploymentName := "win-webserver"
-		defer deleteProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
 
 		g.By("Creating test namespace")
-		createProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		g.By("Creating Windows deployment")
-		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: windowsDebugImage, ResourceLimits: "200m"})
-		err := createResourceFromString(oc, namespace, manifest)
+		manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: WindowsDebugImage, ResourceLimits: "200m"})
+		err := CreateResourceFromString(oc, namespace, manifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
-		err = waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
+		err = WaitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		g.By("Creating memory-based HPA")
 		memoryManifest := generateHPAYAML("hpa-resource-metrics-memory", namespace, deploymentName, 1, 5, 20, "memory", "40Mi")
-		err = createResourceFromString(oc, namespace, memoryManifest)
+		err = CreateResourceFromString(oc, namespace, memoryManifest)
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to create memory HPA")
 		defer func() {
 			if delErr := oc.AsAdmin().WithoutNamespace().Run("delete").Args("hpa", "hpa-resource-metrics-memory", "-n", namespace, "--ignore-not-found").Execute(); delErr != nil {
@@ -1013,12 +1013,12 @@ spec:
 		g.By("Removing memory HPA and scaling deployment back to 1")
 		err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("hpa", "hpa-resource-metrics-memory", "-n", namespace, "--ignore-not-found").Execute()
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to delete memory HPA")
-		err = scaleDeployment(oc, deploymentName, 1, namespace)
+		err = ScaleDeployment(oc, deploymentName, 1, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to scale deployment back to 1 after removing memory HPA")
 
 		g.By("Creating CPU-based HPA")
 		cpuManifest := generateHPAYAML("hpa-resource-metrics-cpu", namespace, deploymentName, 1, 5, 20, "cpu", "1m")
-		err = createResourceFromString(oc, namespace, cpuManifest)
+		err = CreateResourceFromString(oc, namespace, cpuManifest)
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to create CPU HPA")
 		defer func() {
 			if delErr := oc.AsAdmin().WithoutNamespace().Run("delete").Args("hpa", "hpa-resource-metrics-cpu", "-n", namespace, "--ignore-not-found").Execute(); delErr != nil {
@@ -1047,15 +1047,15 @@ spec:
 		g.By("Removing CPU HPA and scaling deployment back to 1")
 		err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("hpa", "hpa-resource-metrics-cpu", "-n", namespace, "--ignore-not-found").Execute()
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to delete CPU HPA")
-		err = scaleDeployment(oc, deploymentName, 1, namespace)
+		err = ScaleDeployment(oc, deploymentName, 1, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to scale deployment back to 1 after removing CPU HPA")
 	})
 
 	g.It("Author:rrasouli-Smokerun-Medium-87711-Windows workload with RuntimeClass [Serial]", func() {
 		namespace := "winc-87711"
 		deploymentName := "win-webserver"
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		g.By("Step 1: Get Windows node and its build version")
 		windowsNode, err := oc.AsAdmin().WithoutNamespace().Run("get").
@@ -1070,7 +1070,7 @@ spec:
 		g.By("Step 2: Create RuntimeClass for Windows build")
 		runtimeClass := namespace + "-runtimeclass"
 		runtimeClassYaml := generateRuntimeClassYAML(runtimeClass, buildID)
-		err = createResourceFromString(oc, "", runtimeClassYaml)
+		err = CreateResourceFromString(oc, "", runtimeClassYaml)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		e2e.Logf("Created RuntimeClass: %s for build ID: %s", runtimeClass, buildID)
 
@@ -1092,10 +1092,10 @@ spec:
 		e2e.Logf("RuntimeClass %s is properly configured with handler runhcs-wcow-process", runtimeClass)
 
 		g.By("Step 4: Create Windows deployment with RuntimeClass")
-		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: windowsDebugImage, IncludeService: true, RuntimeClassName: runtimeClass})
-		err = createResourceFromString(oc, namespace, manifest)
+		manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: WindowsDebugImage, IncludeService: true, RuntimeClassName: runtimeClass})
+		err = CreateResourceFromString(oc, namespace, manifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
-		err = waitForDeploymentReady(oc, deploymentName, namespace, 10*time.Minute)
+		err = WaitForDeploymentReady(oc, deploymentName, namespace, 10*time.Minute)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		g.By("Step 5: Verify pod spec contains correct RuntimeClass")
@@ -1123,8 +1123,8 @@ spec:
 		e2e.Logf("Pod is scheduled on Windows node: %s", nodeName)
 
 		g.By("Step 7: Validate workload functionality via HTTP")
-		if iaasPlatform != "vsphere" && iaasPlatform != "nutanix" && !isNone(oc) {
-			externalIP, err := getExternalIP(iaasPlatform, oc, deploymentName, namespace)
+		if IaasPlatform != "vsphere" && IaasPlatform != "nutanix" && !IsNone(oc) {
+			externalIP, err := getExternalIP(IaasPlatform, oc, deploymentName, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			url := "http://" + net.JoinHostPort(externalIP, "80")
@@ -1157,7 +1157,7 @@ spec:
 			}
 			o.Expect(success).To(o.BeTrue(), "Should be able to connect to Windows web server after %d retries. Last error: %v", maxRetries, lastErr)
 		} else {
-			e2e.Logf("Skipping HTTP connectivity test on platform %s (LoadBalancer not supported)", iaasPlatform)
+			e2e.Logf("Skipping HTTP connectivity test on platform %s (LoadBalancer not supported)", IaasPlatform)
 		}
 
 		g.By("Step 8: Verify pod events show no RuntimeClass errors")
@@ -1173,39 +1173,39 @@ spec:
 		namespace := "winc-28632"
 		winDeployment := "win-webserver"
 		linuxDeployment := "linux-webserver"
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		g.By("Deploy Windows and Linux web servers")
-		winManifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: winDeployment, Namespace: namespace, Image: windowsDebugImage})
-		err := createResourceFromString(oc, namespace, winManifest)
+		winManifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: winDeployment, Namespace: namespace, Image: WindowsDebugImage})
+		err := CreateResourceFromString(oc, namespace, winManifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		linuxManifest := generateLinuxWebServerYAML(linuxDeployment, namespace, linuxDebugImage, 1)
-		err = createResourceFromString(oc, namespace, linuxManifest)
+		err = CreateResourceFromString(oc, namespace, linuxManifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
-		err = waitForDeploymentReady(oc, winDeployment, namespace, 5*time.Minute)
+		err = WaitForDeploymentReady(oc, winDeployment, namespace, 5*time.Minute)
 		o.Expect(err).NotTo(o.HaveOccurred())
-		err = waitForDeploymentReady(oc, linuxDeployment, namespace, 5*time.Minute)
+		err = WaitForDeploymentReady(oc, linuxDeployment, namespace, 5*time.Minute)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		g.By("Check communication: Windows pod <--> Linux pod")
-		winPodNames, err := getWorkloadsNames(oc, winDeployment, namespace)
+		winPodNames, err := GetWorkloadsNames(oc, winDeployment, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(winPodNames).NotTo(o.BeEmpty(), "Windows pod names should not be empty")
-		winPodIPs, err := getWorkloadsIP(oc, winDeployment, namespace)
+		winPodIPs, err := GetWorkloadsIP(oc, winDeployment, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(winPodIPs).NotTo(o.BeEmpty(), "Windows pod IPs should not be empty")
-		linuxPodNames, err := getWorkloadsNames(oc, linuxDeployment, namespace)
+		linuxPodNames, err := GetWorkloadsNames(oc, linuxDeployment, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(linuxPodNames).NotTo(o.BeEmpty(), "Linux pod names should not be empty")
-		linuxPodIPs, err := getWorkloadsIP(oc, linuxDeployment, namespace)
+		linuxPodIPs, err := GetWorkloadsIP(oc, linuxDeployment, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(linuxPodIPs).NotTo(o.BeEmpty(), "Linux pod IPs should not be empty")
 
 		g.By("Windows pod -> Linux pod")
-		psCmd := buildInvokeWebRequestCommand("http://" + net.JoinHostPort(linuxPodIPs[0], "8080"))
+		psCmd := BuildInvokeWebRequestCommand("http://" + net.JoinHostPort(linuxPodIPs[0], "8080"))
 		msg, err := oc.AsAdmin().WithoutNamespace().Run("exec").Args("-n", namespace, winPodNames[0], "--", "pwsh.exe", "-Command", psCmd).Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
 		o.Expect(msg).To(o.ContainSubstring("Linux Container Web Server"), "Failed to access Linux web server from Windows pod")
@@ -1217,10 +1217,10 @@ spec:
 	})
 
 	g.It("Smokerun-Author:rrasouli-High-38186-[wmco] Windows LB service [Slow]", func() {
-		if iaasPlatform == "vsphere" || iaasPlatform == "nutanix" {
-			g.Skip(fmt.Sprintf("Platform %s does not support Load balancer, skipping", iaasPlatform))
+		if IaasPlatform == "vsphere" || IaasPlatform == "nutanix" {
+			g.Skip(fmt.Sprintf("Platform %s does not support Load balancer, skipping", IaasPlatform))
 		}
-		if isNone(oc) {
+		if IsNone(oc) {
 			g.Skip("Platform none does not support Load balancer, skipping")
 		}
 
@@ -1229,17 +1229,17 @@ spec:
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		g.By("Creating Windows web server deployment with LB service")
-		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: windowsDebugImage, IncludeService: true})
-		err := createResourceFromString(oc, namespace, manifest)
+		manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: WindowsDebugImage, IncludeService: true})
+		err := CreateResourceFromString(oc, namespace, manifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
-		err = waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
+		err = WaitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
-		externalIP, err := getExternalIP(iaasPlatform, oc, deploymentName, namespace)
+		externalIP, err := getExternalIP(IaasPlatform, oc, deploymentName, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		lbURL := "http://" + net.JoinHostPort(externalIP, "80")
@@ -1262,7 +1262,7 @@ spec:
 		bgErr := runInBackground(ctx, cancel, checkConnectivity, externalIP, 5)
 
 		g.By("Scale to 6 Windows workloads across nodes")
-		err = scaleDeployment(oc, deploymentName, 6, namespace)
+		err = ScaleDeployment(oc, deploymentName, 6, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred(), "Failed to scale deployment to 6 replicas")
 
 		cancel()
@@ -1315,7 +1315,7 @@ spec:
 			o.Expect(cmName).To(o.Equal(expectedCMName), "ConfigMap name should match WMCO version from logs")
 
 			g.By("Check windowsmachineconfig/desired-version annotation")
-			for _, winHostName := range getWindowsHostNames(oc) {
+			for _, winHostName := range GetWindowsHostNames(oc) {
 				desiredVersion, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("nodes", winHostName,
 					"-o=jsonpath={.metadata.annotations.windowsmachineconfig\\.openshift\\.io\\/desired-version}").Output()
 				o.Expect(err).NotTo(o.HaveOccurred())
@@ -1324,47 +1324,47 @@ spec:
 			}
 
 			g.By("Check that windows-instance-config-daemon serviceaccount exists")
-			_, err = oc.AsAdmin().WithoutNamespace().Run("get").Args("serviceaccount", "windows-instance-config-daemon", "-n", wmcoNamespace).Output()
+			_, err = oc.AsAdmin().WithoutNamespace().Run("get").Args("serviceaccount", "windows-instance-config-daemon", "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By("Delete windows-services configmap and wait for its recreation")
-			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", cmName, "-n", wmcoNamespace).Output()
+			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", cmName, "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			waitForServicesCM(oc, expectedCMName, 10*time.Minute)
 
 			g.By("Attempt to modify the windows-services configmap data")
-			_, err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("configmap", cmName, "-p", `{"data":{"services":"[]"}}`, "-n", wmcoNamespace).Output()
+			_, err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("configmap", cmName, "-p", `{"data":{"services":"[]"}}`, "-n", WMCONamespace).Output()
 			if err == nil {
 				e2e.Failf("It should not be possible to modify configmap %v", cmName)
 			}
 
 			g.By("Attempt to modify the immutable field")
-			_, err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("configmap", cmName, "-p", `{"inmutable":false}`, "-n", wmcoNamespace).Output()
+			_, err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("configmap", cmName, "-p", `{"inmutable":false}`, "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
-			cmImmutable, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("configmap", cmName, "-n", wmcoNamespace, "-o=jsonpath={.immutable}").Output()
+			cmImmutable, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("configmap", cmName, "-n", WMCONamespace, "-o=jsonpath={.immutable}").Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			o.Expect(strings.TrimSpace(cmImmutable)).To(o.Equal("true"),
 				"Immutable field inside %v configmap should not be modifiable", cmName)
 
 			g.By("Stop WMCO, delete existing windows-services configmap and create new dummy ones")
 			defer func() {
-				if scaleErr := scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace); scaleErr != nil {
+				if scaleErr := ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace); scaleErr != nil {
 					e2e.Logf("Warning: failed to scale WMCO back to 1: %v", scaleErr)
 				}
 			}()
-			err = scaleDeployment(oc, wmcoDeploymentName, 0, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 0, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", cmName, "-n", wmcoNamespace).Output()
+			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", cmName, "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			for _, version := range []string{"8.8.8-55657c8", "0.0.1-55657c8", wmcoLogVersion} {
 				manifest := generateWICDConfigMapYAML("windows-services-"+version, "[]")
-				defer oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", "windows-services-"+version, "-n", wmcoNamespace, "--ignore-not-found").Execute()
-				err = createResourceFromString(oc, wmcoNamespace, manifest)
+				defer oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", "windows-services-"+version, "-n", WMCONamespace, "--ignore-not-found").Execute()
+				err = CreateResourceFromString(oc, WMCONamespace, manifest)
 				o.Expect(err).NotTo(o.HaveOccurred())
 			}
 
-			err = scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			waitForServicesCM(oc, expectedCMName, 10*time.Minute)
 		})
@@ -1376,26 +1376,26 @@ spec:
 			targetService := "containerd"
 
 			g.By("Ensure Windows nodes are Ready before proceeding")
-			winHostNames := getWindowsHostNames(oc)
+			winHostNames := GetWindowsHostNames(oc)
 			expectedWindowsNodes := len(winHostNames)
-			waitWindowsNodesReady(oc, expectedWindowsNodes, 10*time.Minute)
+			WaitWindowsNodesReady(oc, expectedWindowsNodes, 10*time.Minute)
 
-			defer waitWindowsNodesReady(oc, expectedWindowsNodes, 15*time.Minute)
+			defer WaitWindowsNodesReady(oc, expectedWindowsNodes, 15*time.Minute)
 
 			for _, nodeName := range winHostNames {
 				g.By(fmt.Sprintf("Modify %v service binPath and check that it gets restored on %v", targetService, nodeName))
 
-				initialBinPath, err := getServiceBinPath(oc, nodeName, windowsDebugImage, targetService)
+				initialBinPath, err := getServiceBinPath(oc, nodeName, WindowsDebugImage, targetService)
 				o.Expect(err).NotTo(o.HaveOccurred())
 				o.Expect(initialBinPath).NotTo(o.BeEmpty(), "initial binPath should not be empty")
 
 				modifiedBinPath := initialBinPath + " --service-name containerd"
-				err = setServiceBinPath(oc, nodeName, windowsDebugImage, targetService, modifiedBinPath)
+				err = setServiceBinPath(oc, nodeName, WindowsDebugImage, targetService, modifiedBinPath)
 				o.Expect(err).NotTo(o.HaveOccurred())
 
 				g.By("Poll for the service binPath to be restored by WICD")
 				pollErr := wait.Poll(10*time.Second, 10*time.Minute, func() (bool, error) {
-					currentBinPath, err := getServiceBinPath(oc, nodeName, windowsDebugImage, targetService)
+					currentBinPath, err := getServiceBinPath(oc, nodeName, WindowsDebugImage, targetService)
 					if err != nil {
 						e2e.Logf("Error getting binPath: %v", err)
 						return false, nil
@@ -1405,7 +1405,7 @@ spec:
 				o.Expect(pollErr).NotTo(o.HaveOccurred(),
 					"Service binPath did not return to initial state within timeout")
 
-				afterBinPath, err := getServiceBinPath(oc, nodeName, windowsDebugImage, targetService)
+				afterBinPath, err := getServiceBinPath(oc, nodeName, WindowsDebugImage, targetService)
 				o.Expect(err).NotTo(o.HaveOccurred())
 				o.Expect(afterBinPath).To(o.Equal(initialBinPath))
 
@@ -1425,9 +1425,9 @@ spec:
 			// The node set must be stable before it is captured: a Windows node replaced by
 			// WMCO between Step 3 and the service checks makes every check on it fail with
 			// "pod ... not found" while the rest of the cluster is healthy.
-			zone := getAvailabilityZone(oc)
-			msName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
-			waitForWindowsMachineSetSettled(ctx, oc, msName, 20*time.Minute, 2*time.Minute)
+			zone := GetAvailabilityZone(oc)
+			msName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
+			WaitForWindowsMachineSetSettled(ctx, oc, msName, 20*time.Minute, 2*time.Minute)
 
 			g.By("Step 1: Fetch the WICD ConfigMap and verify its existence")
 			windowsServicesCM, err := getLatestServicesCMName(oc)
@@ -1435,7 +1435,7 @@ spec:
 			o.Expect(windowsServicesCM).NotTo(o.BeEmpty(), "Expected to find a WICD ConfigMap")
 
 			g.By("Step 2: Extract services from the ConfigMap")
-			payload, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("configmap", windowsServicesCM, "-n", wmcoNamespace, "-o=jsonpath={.data.services}").Output()
+			payload, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("configmap", windowsServicesCM, "-n", WMCONamespace, "-o=jsonpath={.data.services}").Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			o.Expect(payload).NotTo(o.BeEmpty(), "Expected non-empty services payload in ConfigMap")
 
@@ -1445,7 +1445,7 @@ spec:
 			o.Expect(configMapServices).NotTo(o.BeEmpty(), "Expected to find services defined in the ConfigMap")
 
 			g.By("Step 3: Retrieve Windows worker information")
-			winHostNames := getWindowsHostNames(oc)
+			winHostNames := GetWindowsHostNames(oc)
 			o.Expect(winHostNames).NotTo(o.BeEmpty(), "Expected to find Windows worker nodes")
 
 			g.By("Step 4: Verify that each service is running on the Windows worker nodes")
@@ -1457,7 +1457,7 @@ spec:
 				for _, svc := range configMapServices {
 					g.By(fmt.Sprintf("Checking service %s on host %s", svc.Name, nodeName))
 					pollErr := wait.Poll(5*time.Second, 2*time.Minute, func() (bool, error) {
-						ok, err := checkWindowsServiceRunning(oc, nodeName, windowsDebugImage, svc.Name)
+						ok, err := checkWindowsServiceRunning(oc, nodeName, WindowsDebugImage, svc.Name)
 						if err != nil {
 							e2e.Logf("Error checking service %s on %s: %v", svc.Name, nodeName, err)
 							return false, nil
@@ -1471,36 +1471,36 @@ spec:
 
 			g.By("Step 5: Scale WMCO to 0 and remove the existing windows-services ConfigMap")
 			defer func() {
-				if scaleErr := scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace); scaleErr != nil {
+				if scaleErr := ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace); scaleErr != nil {
 					e2e.Logf("Warning: failed to scale WMCO back to 1: %v", scaleErr)
 				}
 			}()
-			err = scaleDeployment(oc, wmcoDeploymentName, 0, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 0, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
-			err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", windowsServicesCM, "-n", wmcoNamespace).Execute()
+			err = oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", windowsServicesCM, "-n", WMCONamespace).Execute()
 			o.Expect(err).NotTo(o.HaveOccurred(), "Failed to delete windows-services ConfigMap %v", windowsServicesCM)
 
 			g.By("Step 6: Generate new service ConfigMap with fake services")
 			newServicesJSON := `[{"name":"new-service-1","path":"C:\\k\\new-service-1.exe --logfile C:\\var\\log\\new-service-1.log","bootstrap":false,"priority":2},{"name":"new-service-2","path":"C:\\k\\new-service-2.exe --logfile C:\\var\\log\\new-service-2.log","bootstrap":false,"priority":3}]`
 			newCMManifest := generateWICDConfigMapYAML("windows-services-"+wmcoLogVersion, newServicesJSON)
-			defer oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", "windows-services-"+wmcoLogVersion, "-n", wmcoNamespace, "--ignore-not-found").Execute()
+			defer oc.AsAdmin().WithoutNamespace().Run("delete").Args("configmap", "windows-services-"+wmcoLogVersion, "-n", WMCONamespace, "--ignore-not-found").Execute()
 
-			err = createResourceFromString(oc, wmcoNamespace, newCMManifest)
+			err = CreateResourceFromString(oc, WMCONamespace, newCMManifest)
 			o.Expect(err).NotTo(o.HaveOccurred(), "Failed to create new windows-services ConfigMap")
 
 			waitForServicesCM(oc, windowsServicesCM, 10*time.Minute)
 
 			g.By("Step 7: Scale WMCO back to 1 and wait for node reconfiguration")
-			err = scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			waitWindowsNodesReady(oc, len(winHostNames), 15*time.Minute)
+			WaitWindowsNodesReady(oc, len(winHostNames), 15*time.Minute)
 
 			g.By("Step 8: Verify the initial state of services (all should be running)")
 			for _, nodeName := range winHostNames {
 				for _, svc := range configMapServices {
 					pollErr := wait.Poll(10*time.Second, 5*time.Minute, func() (bool, error) {
-						ok, err := checkWindowsServiceRunning(oc, nodeName, windowsDebugImage, svc.Name)
+						ok, err := checkWindowsServiceRunning(oc, nodeName, WindowsDebugImage, svc.Name)
 						if err != nil {
 							e2e.Logf("Error checking service %s on %s: %v", svc.Name, nodeName, err)
 							return false, nil
@@ -1568,7 +1568,7 @@ spec:
 			g.By("Step 11: Stop services on Windows workers")
 			maxRetries := 3
 			retryInterval := 30 * time.Second
-			defer waitWindowsNodesReady(oc, len(winHostNames), 15*time.Minute)
+			defer WaitWindowsNodesReady(oc, len(winHostNames), 15*time.Minute)
 
 			// Stop-Service -Force handles the dependency chain that sc.exe stop
 			// cannot (error 1051). Kubelet and containerd are stopped together in
@@ -1590,7 +1590,7 @@ spec:
 							"Stop-Service '%s' -Force -ErrorAction SilentlyContinue; "+
 								"(Get-Service '%s').Status",
 							serviceName, serviceName)
-						status, err := runHostProcessPS(oc, nodeName, windowsDebugImage, cmd)
+						status, err := RunHostProcessPS(oc, nodeName, WindowsDebugImage, cmd)
 						if err != nil {
 							e2e.Logf("Error stopping service %s on %s: %v", serviceName, nodeName, err)
 							lastErr = err
@@ -1619,13 +1619,13 @@ spec:
 				e2e.Logf("Stopping kubelet and containerd on %s (fire-and-forget)", nodeName)
 				cmd := "Stop-Service 'kubelet' -Force -ErrorAction SilentlyContinue; " +
 					"Stop-Service 'containerd' -Force -ErrorAction SilentlyContinue"
-				_, err = runHostProcessPS(oc, nodeName, windowsDebugImage, cmd, false)
+				_, err = RunHostProcessPS(oc, nodeName, WindowsDebugImage, cmd, false)
 				o.Expect(err).NotTo(o.HaveOccurred(),
 					"Failed to launch kubelet/containerd stop on %s", nodeName)
 			}
 
 			g.By("Step 12: Wait for nodes to recover and restore every service from the ConfigMap")
-			waitWindowsNodesReady(oc, len(winHostNames), 15*time.Minute)
+			WaitWindowsNodesReady(oc, len(winHostNames), 15*time.Minute)
 			// WICD applies the services ConfigMap but does not start a service that was
 			// stopped out of band. Without an explicit start, kube-proxy and csi-proxy stay
 			// Stopped and the next serial spec inherits a node where ClusterIP traffic fails
@@ -1636,7 +1636,7 @@ spec:
 						cmd := fmt.Sprintf(
 							"Start-Service '%s' -ErrorAction SilentlyContinue; (Get-Service '%s').Status",
 							svc.Name, svc.Name)
-						status, err := runHostProcessPS(oc, nodeName, windowsDebugImage, cmd)
+						status, err := RunHostProcessPS(oc, nodeName, WindowsDebugImage, cmd)
 						if err != nil {
 							e2e.Logf("Error starting service %s on %s: %v", svc.Name, nodeName, err)
 							continue
@@ -1654,7 +1654,7 @@ spec:
 			for _, nodeName := range winHostNames {
 				for _, svcName := range []string{"kubelet", "containerd", "kube-proxy"} {
 					pollErr := wait.Poll(10*time.Second, 2*time.Minute, func() (bool, error) {
-						ok, err := checkWindowsServiceRunning(oc, nodeName, windowsDebugImage, svcName)
+						ok, err := checkWindowsServiceRunning(oc, nodeName, WindowsDebugImage, svcName)
 						if err != nil {
 							e2e.Logf("Error checking %s on %s: %v", svcName, nodeName, err)
 							return false, nil
@@ -1671,7 +1671,7 @@ spec:
 			for _, nodeName := range winHostNames {
 				for _, service := range unexpectedServices {
 					checkCmd := fmt.Sprintf("Get-Service '%s' -ErrorAction SilentlyContinue", service)
-					output, err := runHostProcessPS(oc, nodeName, windowsDebugImage, checkCmd)
+					output, err := RunHostProcessPS(oc, nodeName, WindowsDebugImage, checkCmd)
 					if err != nil {
 						e2e.Logf("Error checking service %s on %s: %v", service, nodeName, err)
 						continue
@@ -1680,7 +1680,7 @@ spec:
 						continue
 					}
 					statusCmd := fmt.Sprintf("Get-Service '%s' | Select-Object -ExpandProperty Status", service)
-					statusOutput, err := runHostProcessPS(oc, nodeName, windowsDebugImage, statusCmd)
+					statusOutput, err := RunHostProcessPS(oc, nodeName, WindowsDebugImage, statusCmd)
 					if err != nil {
 						e2e.Logf("Error checking status for %s on %s: %v", service, nodeName, err)
 						continue
@@ -1706,20 +1706,20 @@ spec:
 			)
 
 			// Scale down Windows MachineSet to 1 node
-			zone := getAvailabilityZone(oc)
-			windowsMachineSetName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
-			initialReplicas, err := getMachineSetReplicas(oc, windowsMachineSetName)
+			zone := GetAvailabilityZone(oc)
+			windowsMachineSetName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
+			initialReplicas, err := GetMachineSetReplicas(oc, windowsMachineSetName)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			originalWindowsNodeCount := len(getWindowsHostNames(oc))
+			originalWindowsNodeCount := len(GetWindowsHostNames(oc))
 			defer func() {
 				// 20min: WMCO must fully reconfigure each restored node
-				scaleWindowsMachineSet(oc, windowsMachineSetName, 20, initialReplicas, false)
-				waitWindowsNodesReady(oc, originalWindowsNodeCount, 10*time.Minute)
+				ScaleWindowsMachineSet(oc, windowsMachineSetName, 20, initialReplicas, false)
+				WaitWindowsNodesReady(oc, originalWindowsNodeCount, 10*time.Minute)
 			}()
-			scaleWindowsMachineSet(oc, windowsMachineSetName, 15, 1, false) // Scale to 1 node
+			ScaleWindowsMachineSet(oc, windowsMachineSetName, 15, 1, false) // Scale to 1 node
 
 			g.By("Ensure Windows node is Ready before proceeding")
-			waitWindowsNodesReady(oc, 1, 15*time.Minute)
+			WaitWindowsNodesReady(oc, 1, 15*time.Minute)
 
 			initialCertNotBefore, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 				"secrets", "kube-apiserver-to-kubelet-signer", "-n", caNamespace,
@@ -1758,12 +1758,12 @@ spec:
 			o.Expect(err).NotTo(o.HaveOccurred(), "Kubelet CA rotation did not happen")
 
 			g.By("Waiting for Windows node to stabilize after CA rotation")
-			waitWindowsNodesReady(oc, 1, 10*time.Minute)
+			WaitWindowsNodesReady(oc, 1, 10*time.Minute)
 			time.Sleep(3 * time.Minute)
 
 			g.By("Verify kubelet client CA is updated in Windows worker")
 			caBundlePath := `C:\host\k\kubelet-ca.crt`
-			winHostNames := getWindowsHostNames(oc)
+			winHostNames := GetWindowsHostNames(oc)
 			if len(winHostNames) == 0 {
 				e2e.Failf("No Windows nodes found after CA rotation")
 			}
@@ -1779,7 +1779,7 @@ spec:
 					return false, nil
 				}
 
-				bundleContent, err := runDebugNodePS(oc, nodeName, windowsDebugImage,
+				bundleContent, err := runDebugNodePS(oc, nodeName, WindowsDebugImage,
 					fmt.Sprintf("Get-Content -Raw -Path '%s'", caBundlePath))
 				if err != nil || bundleContent == "" {
 					e2e.Logf("Failed fetching or empty CA bundle from Windows node %v: %v", nodeName, err)
@@ -1798,7 +1798,7 @@ spec:
 				"Failed to verify kubelet client CA in Windows worker %v bundle", nodeName)
 
 			g.By("Ensure Windows worker was not restarted after CA rotation")
-			uptimeOutput, err := runHostProcessPS(oc, nodeName, windowsDebugImage,
+			uptimeOutput, err := RunHostProcessPS(oc, nodeName, WindowsDebugImage,
 				`(Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")`)
 			o.Expect(err).NotTo(o.HaveOccurred(), "Failed to get uptime from %s", nodeName)
 
@@ -1815,23 +1815,23 @@ spec:
 	g.It("Smokerun-Author:rrasouli-Longduration-High-33794-Watch cloud private key secret [Timeout:35m][Slow][Disruptive][Serial]",
 		g.SpecTimeout(30*time.Minute),
 		func(ctx g.SpecContext) {
-			if isNone(oc) {
+			if IsNone(oc) {
 				g.Skip("platform none does not support changing namespace and scaling up machines")
 			}
-			if iaasPlatform == "vsphere" {
+			if IaasPlatform == "vsphere" {
 				g.Skip("vsphere does not support key replacement, skipping")
 			}
 
 			g.By("Step 1: Extract private key and clone MachineSet")
-			privateKeyFile := extractPrivateKeyToFile(oc)
+			privateKeyFile := ExtractPrivateKeyToFile(oc)
 			defer os.Remove(privateKeyFile)
 
-			zone := getAvailabilityZone(oc)
-			sourceMSName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
+			zone := GetAvailabilityZone(oc)
+			sourceMSName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
 			// Must always differ from sourceMSName: the deferred cleanup below deletes it.
 			cloneMSName := cloneMachineSetName("1")
 
-			originalNodeNames := getWindowsHostNames(oc)
+			originalNodeNames := GetWindowsHostNames(oc)
 			expectedOriginalNodes := len(originalNodeNames)
 
 			cloneWindowsMachineSet(oc, sourceMSName, cloneMSName)
@@ -1839,38 +1839,38 @@ spec:
 				oc.AsAdmin().WithoutNamespace().Run("delete").Args(
 					"machinesets.machine.openshift.io", cloneMSName, "-n", mcoNamespace,
 					"--ignore-not-found").Execute()
-				waitWindowsNodesReady(oc, expectedOriginalNodes, 15*time.Minute)
+				WaitWindowsNodesReady(oc, expectedOriginalNodes, 15*time.Minute)
 				// The clone removal and the key rotation leave provider work behind; the next
 				// serial spec must start from a MachineSet that has stopped replacing nodes.
 				// The spec context may already be cancelled at this point, so use a fresh one.
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 				defer cancel()
-				waitForWindowsMachineSetSettled(cleanupCtx, oc, sourceMSName, 20*time.Minute, 2*time.Minute)
+				WaitForWindowsMachineSetSettled(cleanupCtx, oc, sourceMSName, 20*time.Minute, 2*time.Minute)
 			}()
 
 			g.By("Step 2: Scale WMCO to 0 and delete secrets")
-			defer scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
-			err := scaleDeployment(oc, wmcoDeploymentName, 0, wmcoNamespace)
+			defer ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
+			err := ScaleDeployment(oc, WMCODeploymentName, 0, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			defer func() {
 				oc.AsAdmin().WithoutNamespace().Run("create").Args(
 					"secret", "generic", "cloud-private-key",
 					"--from-file=private-key.pem="+privateKeyFile,
-					"-n", wmcoNamespace).Execute()
+					"-n", WMCONamespace).Execute()
 			}()
 			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-				"secret", "cloud-private-key", "-n", wmcoNamespace).Output()
+				"secret", "cloud-private-key", "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args(
 				"secret", "windows-user-data", "-n", mcoNamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By("Step 3: Scale WMCO to 1 and verify machine stuck without secrets")
-			err = scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
-			scaleWindowsMachineSet(oc, cloneMSName, 2, 1, true)
+			ScaleWindowsMachineSet(oc, cloneMSName, 2, 1, true)
 
 			pollErr := wait.Poll(5*time.Second, 5*time.Minute, func() (bool, error) {
 				events, _ := oc.AsAdmin().WithoutNamespace().Run("get").Args(
@@ -1893,35 +1893,35 @@ spec:
 			_, err = oc.AsAdmin().WithoutNamespace().Run("create").Args(
 				"secret", "generic", "cloud-private-key",
 				"--from-file=private-key.pem="+privateKeyFile,
-				"-n", wmcoNamespace).Output()
+				"-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			waitForMachinesetReady(oc, cloneMSName, 25, 1)
 
 			g.By("Step 5: Scale down clone and test wrong key name")
-			scaleWindowsMachineSet(oc, cloneMSName, 5, 0, false)
+			ScaleWindowsMachineSet(oc, cloneMSName, 5, 0, false)
 
 			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-				"secret", "cloud-private-key", "-n", wmcoNamespace).Output()
+				"secret", "cloud-private-key", "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			_, err = oc.AsAdmin().WithoutNamespace().Run("create").Args(
 				"secret", "generic", "cloud-private-key",
 				"--from-file=wrong-key.pem="+privateKeyFile,
-				"-n", wmcoNamespace).Output()
+				"-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By("Step 6: Scale up clone and verify WMCO detects missing key")
-			scaleWindowsMachineSet(oc, cloneMSName, 2, 1, true)
+			ScaleWindowsMachineSet(oc, cloneMSName, 2, 1, true)
 			waitUntilWMCOStatusChanged(oc, "cloud-private-key missing", "1m")
 
 			g.By("Step 7: Replace with correct key and verify reconciliation")
 			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-				"secret", "cloud-private-key", "-n", wmcoNamespace).Output()
+				"secret", "cloud-private-key", "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			_, err = oc.AsAdmin().WithoutNamespace().Run("create").Args(
 				"secret", "generic", "cloud-private-key",
 				"--from-file=private-key.pem="+privateKeyFile,
-				"-n", wmcoNamespace).Output()
+				"-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 			waitForMachinesetReady(oc, cloneMSName, 25, 1)
 		})
@@ -1930,48 +1930,48 @@ spec:
 	g.It("Smokerun-Author:rrasouli-Longduration-High-39451-Access Windows workload through clusterIP [Timeout:35m][Slow][Disruptive][Serial]",
 		g.SpecTimeout(30*time.Minute),
 		func(ctx g.SpecContext) {
-			if isNone(oc) {
+			if IsNone(oc) {
 				g.Skip("platform none does not support scaling up machineset tests")
 			}
 
 			namespace := "winc-39451"
 			winDeployment := "win-webserver"
 			linuxDeployment := "linux-webserver"
-			defer deleteProject(oc, namespace)
-			createProject(oc, namespace)
+			defer DeleteProject(oc, namespace)
+			CreateProject(oc, namespace)
 
 			g.By("Step 1: Deploy Windows and Linux web server workloads with ClusterIP services")
-			winManifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: winDeployment, Namespace: namespace, Image: windowsDebugImage})
-			err := createResourceFromString(oc, namespace, winManifest)
+			winManifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: winDeployment, Namespace: namespace, Image: WindowsDebugImage})
+			err := CreateResourceFromString(oc, namespace, winManifest)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			winSvcManifest := generateClusterIPServiceYAML(winDeployment, namespace, winDeployment, 80)
-			err = createResourceFromString(oc, namespace, winSvcManifest)
+			err = CreateResourceFromString(oc, namespace, winSvcManifest)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			err = waitForDeploymentReady(oc, winDeployment, namespace, 5*time.Minute)
+			err = WaitForDeploymentReady(oc, winDeployment, namespace, 5*time.Minute)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			linuxManifest := generateLinuxWebServerYAML(linuxDeployment, namespace, linuxDebugImage, 1)
-			err = createResourceFromString(oc, namespace, linuxManifest)
+			err = CreateResourceFromString(oc, namespace, linuxManifest)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			linuxSvcManifest := generateClusterIPServiceYAML(linuxDeployment, namespace, linuxDeployment, 8080)
-			err = createResourceFromString(oc, namespace, linuxSvcManifest)
+			err = CreateResourceFromString(oc, namespace, linuxSvcManifest)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			err = waitForDeploymentReady(oc, linuxDeployment, namespace, 5*time.Minute)
+			err = WaitForDeploymentReady(oc, linuxDeployment, namespace, 5*time.Minute)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By("Step 2: Verify cross-platform ClusterIP connectivity")
-			windowsClusterIP, err := getServiceClusterIP(oc, winDeployment, namespace)
+			windowsClusterIP, err := GetServiceClusterIP(oc, winDeployment, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			linuxClusterIP, err := getServiceClusterIP(oc, linuxDeployment, namespace)
+			linuxClusterIP, err := GetServiceClusterIP(oc, linuxDeployment, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			winPods, err := getWorkloadsNames(oc, winDeployment, namespace)
+			winPods, err := GetWorkloadsNames(oc, winDeployment, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			linuxPods, err := getWorkloadsNames(oc, linuxDeployment, namespace)
+			linuxPods, err := GetWorkloadsNames(oc, linuxDeployment, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			e2e.Logf("Windows ClusterIP: %s, Linux ClusterIP: %s", windowsClusterIP, linuxClusterIP)
 
 			// Windows Pod -> Linux Service
-			psCmd := buildInvokeWebRequestCommand("http://" + linuxClusterIP + ":8080")
+			psCmd := BuildInvokeWebRequestCommand("http://" + linuxClusterIP + ":8080")
 			msg, err := oc.AsAdmin().WithoutNamespace().Run("exec").Args(
 				"-n", namespace, winPods[0], "--", "pwsh.exe", "-Command", psCmd).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
@@ -1986,13 +1986,13 @@ spec:
 				"Failed to access Windows ClusterIP from Linux pod")
 
 			g.By("Step 3: Scale Windows deployment and verify new pod connectivity")
-			err = scaleDeployment(oc, winDeployment, 2, namespace)
+			err = ScaleDeployment(oc, winDeployment, 2, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			winPods, err = getWorkloadsNames(oc, winDeployment, namespace)
+			winPods, err = GetWorkloadsNames(oc, winDeployment, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			// New Windows Pod -> Linux Service
-			psCmd = buildInvokeWebRequestCommand("http://" + linuxClusterIP + ":8080")
+			psCmd = BuildInvokeWebRequestCommand("http://" + linuxClusterIP + ":8080")
 			msg, err = oc.AsAdmin().WithoutNamespace().Run("exec").Args(
 				"-n", namespace, winPods[1], "--", "pwsh.exe", "-Command", psCmd).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
@@ -2000,9 +2000,9 @@ spec:
 				"Failed to access Linux ClusterIP from scaled Windows pod")
 
 			g.By("Step 4: Scale Windows MachineSet and verify cross-node connectivity")
-			if iaasPlatform == "azure" {
-				zone := getAvailabilityZone(oc)
-				windowsMachineSetName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
+			if IaasPlatform == "azure" {
+				zone := GetAvailabilityZone(oc)
+				windowsMachineSetName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
 				publicIPValue, azErr := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 					"machineset", windowsMachineSetName, "-n", mcoNamespace,
 					"-o", "jsonpath={.spec.template.spec.publicIP}").Output()
@@ -2012,25 +2012,25 @@ spec:
 				}
 			}
 
-			zone := getAvailabilityZone(oc)
-			windowsMachineSetName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
+			zone := GetAvailabilityZone(oc)
+			windowsMachineSetName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
 			// This MachineSet owns only a subset of the cluster's Windows nodes, so cleanup must
 			// restore its own replica count. Hardcoding it to 2 scales the MachineSet past its
 			// original size and leaves the cluster with an extra Windows node.
-			initialReplicas, err := getMachineSetReplicas(oc, windowsMachineSetName)
+			initialReplicas, err := GetMachineSetReplicas(oc, windowsMachineSetName)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			originalWindowsNodeCount := len(getWindowsHostNames(oc))
+			originalWindowsNodeCount := len(GetWindowsHostNames(oc))
 			defer func() {
-				scaleWindowsMachineSet(oc, windowsMachineSetName, 10, initialReplicas, false)
-				waitWindowsNodesReady(oc, originalWindowsNodeCount, 15*time.Minute)
+				ScaleWindowsMachineSet(oc, windowsMachineSetName, 10, initialReplicas, false)
+				WaitWindowsNodesReady(oc, originalWindowsNodeCount, 15*time.Minute)
 			}()
-			scaleWindowsMachineSet(oc, windowsMachineSetName, 15, initialReplicas+1, false)
-			waitWindowsNodesReady(oc, originalWindowsNodeCount+1, 1200*time.Second)
+			ScaleWindowsMachineSet(oc, windowsMachineSetName, 15, initialReplicas+1, false)
+			WaitWindowsNodesReady(oc, originalWindowsNodeCount+1, 1200*time.Second)
 
-			winPods, err = getWorkloadsNames(oc, winDeployment, namespace)
+			winPods, err = GetWorkloadsNames(oc, winDeployment, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
-			psCmd = buildInvokeWebRequestCommand("http://" + linuxClusterIP + ":8080")
+			psCmd = BuildInvokeWebRequestCommand("http://" + linuxClusterIP + ":8080")
 			msg, err = oc.AsAdmin().WithoutNamespace().Run("exec").Args(
 				"-n", namespace, winPods[1], "--", "pwsh.exe", "-Command", psCmd).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
@@ -2042,39 +2042,39 @@ spec:
 	g.It("Author:sgao-Longduration-Smokerun-Medium-39030-Re queue on Windows machines edge cases [Timeout:35m][Slow][Disruptive][Serial]",
 		g.SpecTimeout(30*time.Minute),
 		func(ctx g.SpecContext) {
-			if isNone(oc) {
+			if IsNone(oc) {
 				g.Skip("platform none does not support scaling up Windows machines")
 			}
 
 			g.By("Step 1: Scale down WMCO")
-			defer scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
-			err := scaleDeployment(oc, wmcoDeploymentName, 0, wmcoNamespace)
+			defer ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
+			err := ScaleDeployment(oc, WMCODeploymentName, 0, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By("Step 2: Scale up the Windows MachineSet while WMCO is down")
-			zone := getAvailabilityZone(oc)
-			windowsMachineSetName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
-			initialReplicas, err := getMachineSetReplicas(oc, windowsMachineSetName)
+			zone := GetAvailabilityZone(oc)
+			windowsMachineSetName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
+			initialReplicas, err := GetMachineSetReplicas(oc, windowsMachineSetName)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			originalWindowsNodeCount := len(getWindowsHostNames(oc))
-			defer waitWindowsNodesReady(oc, originalWindowsNodeCount, 1000*time.Second)
-			defer scaleWindowsMachineSet(oc, windowsMachineSetName, 10, initialReplicas, false)
-			scaleWindowsMachineSet(oc, windowsMachineSetName, 10, initialReplicas+1, true)
+			originalWindowsNodeCount := len(GetWindowsHostNames(oc))
+			defer WaitWindowsNodesReady(oc, originalWindowsNodeCount, 1000*time.Second)
+			defer ScaleWindowsMachineSet(oc, windowsMachineSetName, 10, initialReplicas, false)
+			ScaleWindowsMachineSet(oc, windowsMachineSetName, 10, initialReplicas+1, true)
 
 			g.By("Step 3: Scale up WMCO")
-			err = scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			waitForMachinesetReady(oc, windowsMachineSetName, 15, initialReplicas+1)
 
 			g.By("Step 4: Verify machines created before WMCO starts are reconciled")
-			waitWindowsNodesReady(oc, originalWindowsNodeCount+1, 1200*time.Second)
+			WaitWindowsNodesReady(oc, originalWindowsNodeCount+1, 1200*time.Second)
 		})
 
 	// author: rrasouli@redhat.com
 	g.It("Author:rrasouli-Smokerun-High-87809-Node drain with DaemonSet workloads during Windows reconciliation [Timeout:35m][Disruptive][Serial]",
 		g.SpecTimeout(30*time.Minute),
 		func(ctx g.SpecContext) {
-			if isNone(oc) {
+			if IsNone(oc) {
 				g.Skip("platform none does not support Windows node reconciliation")
 			}
 
@@ -2084,15 +2084,15 @@ spec:
 
 			// The previous serial spec can leave WMCO replacing Machines; this spec caches node
 			// names and drains one of them, so it must start from a converged MachineSet.
-			zone := getAvailabilityZone(oc)
-			msName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
-			waitForWindowsMachineSetSettled(ctx, oc, msName, 20*time.Minute, 2*time.Minute)
+			zone := GetAvailabilityZone(oc)
+			msName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
+			WaitForWindowsMachineSetSettled(ctx, oc, msName, 20*time.Minute, 2*time.Minute)
 
-			createProject(oc, namespace)
+			CreateProject(oc, namespace)
 
 			g.By("Step 1: Deploy DaemonSet targeting Windows nodes")
-			manifest := generateWindowsDaemonSetYAML(daemonSetName, namespace, appLabel, windowsDebugImage)
-			err := createResourceFromString(oc, namespace, manifest)
+			manifest := generateWindowsDaemonSetYAML(daemonSetName, namespace, appLabel, WindowsDebugImage)
+			err := CreateResourceFromString(oc, namespace, manifest)
 			o.Expect(err).NotTo(o.HaveOccurred(), "Failed to create DaemonSet")
 
 			g.By("Step 2: Wait for DaemonSet to be ready on all Windows nodes")
@@ -2101,12 +2101,12 @@ spec:
 			windowsNodes, err := machineSetNodeNames(oc, msName)
 			o.Expect(err).NotTo(o.HaveOccurred(), "Failed to list the nodes of MachineSet %s", msName)
 			o.Expect(windowsNodes).NotTo(o.BeEmpty(), "No Windows nodes found")
-			expectedCount := len(getWindowsHostNames(oc))
-			defer waitForMachineSetNodesReady(oc, msName, len(windowsNodes), 15*time.Minute)
+			expectedCount := len(GetWindowsHostNames(oc))
+			defer WaitForMachineSetNodesReady(oc, msName, len(windowsNodes), 15*time.Minute)
 			defer func() {
 				oc.AsAdmin().WithoutNamespace().Run("delete").Args("daemonset", daemonSetName, "-n", namespace, "--ignore-not-found").Execute()
 			}()
-			defer deleteProject(oc, namespace)
+			defer DeleteProject(oc, namespace)
 			o.Expect(expectedCount).To(o.BeNumerically(">", 0), "No Windows nodes found")
 
 			pollErr := wait.Poll(30*time.Second, 10*time.Minute, func() (bool, error) {
@@ -2130,7 +2130,7 @@ spec:
 			// can report recovered during a healthy window while WMCO still has another pass to do.
 			// Deferred so it runs last and covers a failure in any later step too. windowsNode is
 			// captured by reference: Step 7 may have to substitute a replacement node.
-			defer func() { waitWMCOReconfigurationComplete(oc, windowsNode, 10*time.Minute) }()
+			defer func() { WaitWMCOReconfigurationComplete(oc, windowsNode, 10*time.Minute) }()
 
 			g.By(fmt.Sprintf("Step 3: Manually drain node %s with --ignore-daemonsets", windowsNode))
 			_, err = oc.AsAdmin().WithoutNamespace().Run("adm").Args(
@@ -2194,34 +2194,34 @@ spec:
 	g.It("OCP-42047 Cluster autoscaling with Windows nodes [Serial][Disruptive][Timeout:55m]",
 		g.SpecTimeout(50*time.Minute),
 		func(ctx g.SpecContext) {
-			if isNone(oc) {
+			if IsNone(oc) {
 				g.Skip("platform none does not support changing namespace and scaling up machines")
 			}
 
 			namespace := "winc-42047"
-			defer deleteProject(oc, namespace)
-			createProject(oc, namespace)
+			defer DeleteProject(oc, namespace)
+			CreateProject(oc, namespace)
 
 			g.By("Step 1: Clone Windows MachineSet and scale to 1")
-			zone := getAvailabilityZone(oc)
-			sourceMSName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
+			zone := GetAvailabilityZone(oc)
+			sourceMSName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
 			cloneMSName := cloneMachineSetName("2")
 			o.Expect(cloneMSName).NotTo(o.Equal(sourceMSName))
 
-			originalWindowsNodeCount := len(getWindowsHostNames(oc))
+			originalWindowsNodeCount := len(GetWindowsHostNames(oc))
 			cloneWindowsMachineSet(oc, sourceMSName, cloneMSName)
 			g.DeferCleanup(func() {
 				oc.AsAdmin().WithoutNamespace().Run("delete").Args(
 					"machinesets.machine.openshift.io", cloneMSName, "-n", mcoNamespace,
 					"--ignore-not-found").Execute()
-				waitWindowsNodesReady(oc, originalWindowsNodeCount, 15*time.Minute)
+				WaitWindowsNodesReady(oc, originalWindowsNodeCount, 15*time.Minute)
 				// Deleting a clone leaves the provider finishing VM removals; do not hand that
 				// churn to the next serial spec. The spec context may already be cancelled here.
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 				defer cancel()
-				waitForWindowsMachineSetSettled(cleanupCtx, oc, sourceMSName, 20*time.Minute, 2*time.Minute)
+				WaitForWindowsMachineSetSettled(cleanupCtx, oc, sourceMSName, 20*time.Minute, 2*time.Minute)
 			})
-			scaleWindowsMachineSet(oc, cloneMSName, 25, 1, false)
+			ScaleWindowsMachineSet(oc, cloneMSName, 25, 1, false)
 
 			nodeListCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			nodes, listErr := oc.AdminKubeClient().CoreV1().Nodes().List(nodeListCtx, metav1.ListOptions{})
@@ -2233,25 +2233,25 @@ spec:
 
 			g.By("Step 2: Create cluster and machine autoscaler")
 			clusterAutoscalerYAML := generateClusterAutoscalerYAML(maxNodesTotal)
-			err := createResourceFromString(oc, "", clusterAutoscalerYAML)
+			err := CreateResourceFromString(oc, "", clusterAutoscalerYAML)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			defer oc.AsAdmin().WithoutNamespace().Run("delete").Args(
 				"clusterautoscaler", "default", "--ignore-not-found").Execute()
 
 			machineAutoscalerYAML := generateMachineAutoscalerYAML(cloneMSName, 1, 4)
-			err = createResourceFromString(oc, mcoNamespace, machineAutoscalerYAML)
+			err = CreateResourceFromString(oc, mcoNamespace, machineAutoscalerYAML)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			defer oc.AsAdmin().WithoutNamespace().Run("delete").Args(
 				"machineautoscaler", cloneMSName, "-n", mcoNamespace, "--ignore-not-found").Execute()
 
 			g.By("Step 3: Create Windows workloads with resource limits")
-			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: windowsWorkloads, Namespace: namespace, Image: windowsDebugImage, ResourceLimits: "2"})
-			err = createResourceFromString(oc, namespace, manifest)
+			manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: WindowsWorkloads, Namespace: namespace, Image: WindowsDebugImage, ResourceLimits: "2"})
+			err = CreateResourceFromString(oc, namespace, manifest)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			err = waitForDeploymentReady(oc, windowsWorkloads, namespace, 5*time.Minute)
+			err = WaitForDeploymentReady(oc, WindowsWorkloads, namespace, 5*time.Minute)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
-			baselineReplicas, err := getMachineSetReplicas(oc, cloneMSName)
+			baselineReplicas, err := GetMachineSetReplicas(oc, cloneMSName)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			// Size the pressure from per-node capacity: a 2-CPU pod fits once on a 3.5 vCPU
 			// vSphere node and three times on an Azure 8 vCPU node, so neither a flat node count
@@ -2264,7 +2264,7 @@ spec:
 			g.By(fmt.Sprintf("Step 4: Scale up the Windows workload to %d to create autoscaler pressure", desiredReplicas))
 			// The extra replicas are meant to stay Pending until the autoscaler adds a node, so
 			// do not wait for readiness here; Step 5 waits for the Machine instead.
-			err = scaleDeploymentReplicasOnly(oc, windowsWorkloads, desiredReplicas, namespace)
+			err = scaleDeploymentReplicasOnly(oc, WindowsWorkloads, desiredReplicas, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By(fmt.Sprintf("Step 5: Wait for clone MachineSet to auto scale from %d to %d", baselineReplicas, baselineReplicas+1))
@@ -2275,15 +2275,15 @@ spec:
 			waitForMachinesetReady(oc, cloneMSName, 30, baselineReplicas+1)
 
 			g.By("Step 6: Scale down the Windows workload to 1 and verify autoscaler scales down the clone MachineSet")
-			err = scaleDeployment(oc, windowsWorkloads, 1, namespace)
+			err = ScaleDeployment(oc, WindowsWorkloads, 1, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			// waitForMachinesetReady uses >= semantics (readyReplicas >= target), so it
 			// would return immediately after scale-up when the MachineSet still sits at
-			// baselineReplicas+1. Poll .spec.replicas via getMachineSetReplicas instead
+			// baselineReplicas+1. Poll .spec.replicas via GetMachineSetReplicas instead
 			// to confirm the cluster-autoscaler actually scaled the MachineSet back down.
 			pollErr := wait.Poll(30*time.Second, 10*time.Minute, func() (bool, error) {
-				currentReplicas, err := getMachineSetReplicas(oc, cloneMSName)
+				currentReplicas, err := GetMachineSetReplicas(oc, cloneMSName)
 				if err != nil {
 					e2e.Logf("Error getting MachineSet replicas: %v", err)
 					return false, nil
@@ -2302,35 +2302,35 @@ spec:
 		func(ctx g.SpecContext) {
 			// vSphere contains a builtin private and public key with its template,
 			// currently changing its private key is super challenging
-			if iaasPlatform == "vsphere" {
-				g.Skip(fmt.Sprintf("%s does not support key replacement, skipping", iaasPlatform))
+			if IaasPlatform == "vsphere" {
+				g.Skip(fmt.Sprintf("%s does not support key replacement, skipping", IaasPlatform))
 			}
-			if isNone(oc) {
+			if IsNone(oc) {
 				g.Skip("Platform none does not support key replacement, skipping")
 			}
 
 			g.By("Step 1: Capture initial state and extract private key")
-			zone := getAvailabilityZone(oc)
-			msName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
-			initialReplicas, err := getMachineSetReplicas(oc, msName)
+			zone := GetAvailabilityZone(oc)
+			msName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
+			initialReplicas, err := GetMachineSetReplicas(oc, msName)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			privateKeyFile := extractPrivateKeyToFile(oc)
+			privateKeyFile := ExtractPrivateKeyToFile(oc)
 			g.DeferCleanup(func() { os.Remove(privateKeyFile) })
 
 			g.By("Step 2: Scale down the machineset to 1")
 			g.DeferCleanup(func() {
-				scaleWindowsMachineSet(oc, msName, 45, initialReplicas, false)
+				ScaleWindowsMachineSet(oc, msName, 45, initialReplicas, false)
 				// Count only the Machines of this MachineSet: a clone node left behind by an
 				// earlier serial spec made a cluster-wide count unreachable.
-				waitForMachineSetNodesReady(oc, msName, initialReplicas, 40*time.Minute)
+				WaitForMachineSetNodesReady(oc, msName, initialReplicas, 40*time.Minute)
 			})
-			scaleWindowsMachineSet(oc, msName, 18, 1, false)
+			ScaleWindowsMachineSet(oc, msName, 18, 1, false)
 
 			g.By("Step 3: Scale down WMCO to 0")
 			g.DeferCleanup(func() {
-				scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
+				ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
 			})
-			err = scaleDeployment(oc, wmcoDeploymentName, 0, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 0, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			keyPath, err := generateTestPrivateKey()
@@ -2344,27 +2344,27 @@ spec:
 				out, err := oc.AsAdmin().WithoutNamespace().Run("create").Args(
 					"secret", "generic", "cloud-private-key",
 					"--from-file=private-key.pem="+privateKeyFile,
-					"-n", wmcoNamespace).Output()
+					"-n", WMCONamespace).Output()
 				o.Expect(err).NotTo(o.HaveOccurred(), "failed to restore cloud-private-key secret: %s", out)
 			})
 			_, err = oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-				"secret", "cloud-private-key", "-n", wmcoNamespace).Output()
+				"secret", "cloud-private-key", "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.DeferCleanup(func() {
 				oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-					"secret", "cloud-private-key", "-n", wmcoNamespace).Execute()
+					"secret", "cloud-private-key", "-n", WMCONamespace).Execute()
 			})
 			_, err = oc.AsAdmin().WithoutNamespace().Run("create").Args(
 				"secret", "generic", "cloud-private-key",
-				"--from-file=private-key.pem="+keyPath, "-n", wmcoNamespace).Output()
+				"--from-file=private-key.pem="+keyPath, "-n", WMCONamespace).Output()
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By("Step 5: Scale up the machineset")
-			scaleWindowsMachineSet(oc, msName, 18, initialReplicas, true)
+			ScaleWindowsMachineSet(oc, msName, 18, initialReplicas, true)
 
 			g.By("Step 6: Wait for nodes to be in a Ready status")
-			err = scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			pollErr := wait.PollUntilContextTimeout(ctx, 15*time.Second, 35*time.Minute, true,
 				func(pollCtx context.Context) (bool, error) {
@@ -2389,42 +2389,42 @@ spec:
 				})
 			o.Expect(pollErr).NotTo(o.HaveOccurred(),
 				"target MachineSet nodes did not become Ready with the replacement public key within 35 minutes")
-			waitForMachineSetNodesReady(oc, msName, initialReplicas, 40*time.Minute)
+			WaitForMachineSetNodesReady(oc, msName, initialReplicas, 40*time.Minute)
 		})
 
 	// author: rrasouli@redhat.com
 	g.It("OCP-35707 Re-create Windows nodes not matching wmco version annotation [Serial][Disruptive][Timeout:50m]",
 		g.SpecTimeout(45*time.Minute),
 		func(ctx g.SpecContext) {
-			if isNone(oc) {
-				g.Skip(fmt.Sprintf("%s does not support LB nor machineset, skipping", iaasPlatform))
+			if IsNone(oc) {
+				g.Skip(fmt.Sprintf("%s does not support LB nor machineset, skipping", IaasPlatform))
 			}
 
 			namespace := "winc-35707"
 			deploymentName := "win-webserver"
-			createProject(oc, namespace)
-			defer deleteProject(oc, namespace)
+			CreateProject(oc, namespace)
+			defer DeleteProject(oc, namespace)
 
 			g.By("Step 1: Capture initial state")
-			zone := getAvailabilityZone(oc)
-			msName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, zone)
-			initialReplicas, err := getMachineSetReplicas(oc, msName)
+			zone := GetAvailabilityZone(oc)
+			msName := GetWindowsMachineSetName(oc, DefaultWindowsMS, IaasPlatform, zone)
+			initialReplicas, err := GetMachineSetReplicas(oc, msName)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			expectedNodes := len(getWindowsHostNames(oc))
+			expectedNodes := len(GetWindowsHostNames(oc))
 
 			g.By("Step 2: Deploy Windows web server workload")
-			includeLB := iaasPlatform != "vsphere" && iaasPlatform != "nutanix"
-			manifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: windowsDebugImage, IncludeService: includeLB})
-			err = createResourceFromString(oc, namespace, manifest)
+			includeLB := IaasPlatform != "vsphere" && IaasPlatform != "nutanix"
+			manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: WindowsDebugImage, IncludeService: includeLB})
+			err = CreateResourceFromString(oc, namespace, manifest)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			err = waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
+			err = WaitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			// Background connectivity check
 			var bgCtx context.Context
 			var bgCancel context.CancelFunc
 			if includeLB {
-				externalIP, exErr := getExternalIP(iaasPlatform, oc, deploymentName, namespace)
+				externalIP, exErr := getExternalIP(IaasPlatform, oc, deploymentName, namespace)
 				o.Expect(exErr).NotTo(o.HaveOccurred())
 				bgCtx, bgCancel = context.WithCancel(context.Background())
 				defer bgCancel()
@@ -2440,25 +2440,25 @@ spec:
 				// Wait for the converged MachineSet below instead of a separate readiness wait: the
 				// settle checks membership and readiness within its own deadline, and the spec
 				// context may already be cancelled when this runs.
-				scaleWindowsMachineSet(oc, msName, 18, initialReplicas, true)
+				ScaleWindowsMachineSet(oc, msName, 18, initialReplicas, true)
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
 				defer cancel()
-				waitForWindowsMachineSetSettled(cleanupCtx, oc, msName, 30*time.Minute, 3*time.Minute)
+				WaitForWindowsMachineSetSettled(cleanupCtx, oc, msName, 30*time.Minute, 3*time.Minute)
 			}()
-			scaleWindowsMachineSet(oc, msName, 18, initialReplicas+1, false)
+			ScaleWindowsMachineSet(oc, msName, 18, initialReplicas+1, false)
 			// Wait for the added node to be in Ready state, otherwise workloads
 			// won't get scheduled into it.
-			waitWindowsNodesReady(oc, expectedNodes+1, 300*time.Second)
+			WaitWindowsNodesReady(oc, expectedNodes+1, 300*time.Second)
 
 			g.By("Step 4: Scale workloads to 9")
-			err = scaleDeployment(oc, deploymentName, 9, namespace)
+			err = ScaleDeployment(oc, deploymentName, 9, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 
 			g.By("Step 5: Tamper Windows machines version annotation and verify service continues")
-			defer scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
-			err = scaleDeployment(oc, wmcoDeploymentName, 0, wmcoNamespace)
+			defer ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 0, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
-			for _, node := range getWindowsHostNames(oc) {
+			for _, node := range GetWindowsHostNames(oc) {
 				_, annotateErr := oc.AsAdmin().WithoutNamespace().Run("annotate").Args("node", node, "--overwrite",
 					"windowsmachineconfig.openshift.io/version=invalidVersion").Output()
 				o.Expect(annotateErr).NotTo(o.HaveOccurred(), "failed to annotate node %s", node)
@@ -2466,7 +2466,7 @@ spec:
 			}
 			// Scaling WMCO back to 1 we can expect to have new nodes instead of
 			// wrong version annotated nodes
-			err = scaleDeployment(oc, wmcoDeploymentName, 1, wmcoNamespace)
+			err = ScaleDeployment(oc, WMCODeploymentName, 1, WMCONamespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			msg, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 				"pods", "-owide", "-n", namespace).Output()
@@ -2499,24 +2499,24 @@ spec:
 
 	// author: sgao@redhat.com
 	g.It("Smokerun-Author:sgao-Medium-37472-Idempotent check of service running in Windows node [Disruptive]", func() {
-		if isNone(oc) {
+		if IsNone(oc) {
 			g.Skip("platform none does not support load balancer nor external IP tests")
 		}
 
 		namespace := "winc-37472"
 		deploymentName := "win-webserver"
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		g.By("Step 1: Deploy Windows web server workload")
-		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: windowsDebugImage, IncludeService: true})
-		err := createResourceFromString(oc, namespace, manifest)
+		manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{Name: deploymentName, Namespace: namespace, Image: WindowsDebugImage, IncludeService: true})
+		err := CreateResourceFromString(oc, namespace, manifest)
 		o.Expect(err).NotTo(o.HaveOccurred())
-		err = waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
+		err = WaitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute)
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		g.By("Step 2: Remove version annotation to trigger reconciliation")
-		windowsHostName := getWindowsHostNames(oc)[0]
+		windowsHostName := GetWindowsHostNames(oc)[0]
 		_, err = oc.AsAdmin().WithoutNamespace().Run("annotate").Args("node", windowsHostName, "windowsmachineconfig.openshift.io/version-").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
 
@@ -2524,8 +2524,8 @@ spec:
 		waitVersionAnnotationReady(oc, windowsHostName, 60*time.Second, 1200*time.Second)
 
 		g.By("Step 4: Verify LB service connectivity after reconciliation")
-		if iaasPlatform != "vsphere" && iaasPlatform != "nutanix" {
-			externalIP, err := getExternalIP(iaasPlatform, oc, deploymentName, namespace)
+		if IaasPlatform != "vsphere" && IaasPlatform != "nutanix" {
+			externalIP, err := getExternalIP(IaasPlatform, oc, deploymentName, namespace)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			pollErr := wait.Poll(20*time.Second, 5*time.Minute, func() (bool, error) {
 				msg, _ := exec.Command("bash", "-c", "curl "+externalIP).Output()
@@ -2538,284 +2538,16 @@ spec:
 			})
 			o.Expect(pollErr).NotTo(o.HaveOccurred(), "Load balancer not ready after 5 minutes")
 		} else {
-			e2e.Logf("Platform %s does not support Load balancer, skipping LB check", iaasPlatform)
+			e2e.Logf("Platform %s does not support Load balancer, skipping LB check", IaasPlatform)
 		}
 	})
 
-	// author: rrasouli@redhat.com
-	// Timeout budget: 5m deployment readiness + the conservative 22m restoration deadline = 27m.
-	// The Origin runner reserves another 5m beyond Ginkgo for reporting and teardown.
-	g.It("Author:rrasouli-Medium-90117-[tls-adherence]-WMCO metrics endpoint uses default Intermediate TLS profile [Timeout:35m][Serial][Disruptive]",
-		g.SpecTimeout(30*time.Minute), func(ctx g.SpecContext) {
-
-			g.By("Save original apiserver TLS configuration")
-			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsSecurityProfile}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			origAdherence, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsAdherence}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			if origAdherence != "StrictAllComponents" {
-				g.Skip("TLS adherence must be preconfigured as StrictAllComponents for this test")
-			}
-			if tlsProfileType(origTLSProfile) != "Intermediate" {
-				g.Skip("default profile test requires the API server TLS profile to be Intermediate")
-			}
-			e2e.Logf("Original TLS profile: %q, adherence: %q", origTLSProfile, origAdherence)
-
-			defer func() {
-				g.By("Restore original apiserver TLS configuration")
-				o.Expect(restoreAPIServerTLSAndWait(oc, origAdherence, origTLSProfile, 0)).NotTo(o.HaveOccurred())
-			}()
-
-			g.By("Use preconfigured StrictAllComponents adherence")
-
-			err = waitForDeploymentReady(oc, wmcoDeploymentName, wmcoNamespace, 5*time.Minute)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Verify WMCO logs show TLS configuration loaded with Intermediate profile")
-			logs, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args(
-				wmcoDeployment, "-n", wmcoNamespace).Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			o.Expect(logs).To(o.ContainSubstring("TLS configuration loaded"),
-				"WMCO logs should show TLS configuration was loaded")
-			o.Expect(logs).To(o.ContainSubstring("VersionTLS12"),
-				"Default Intermediate profile should use VersionTLS12")
-
-			g.By("Verify Prometheus ServiceMonitor exists for WMCO metrics")
-			smOutput, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"servicemonitor", "windows-exporter", "-n", wmcoNamespace).Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			o.Expect(smOutput).To(o.ContainSubstring("windows-exporter"))
-		})
-
-	// author: rrasouli@redhat.com
-	// Timeout budget: 11m optional alternate rollout + 15m target rollout/log/node checks +
-	// 22m restoration = 48m. Ginkgo has 12m command overhead; the runner has another 5m.
-	g.It("Author:rrasouli-Critical-90118-[tls-adherence]-WMCO pod restarts when APIServer TLS security profile changes [Timeout:65m][Serial][Disruptive]",
-		g.SpecTimeout(60*time.Minute), func(ctx g.SpecContext) {
-
-			g.By("Save original apiserver TLS configuration")
-			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsSecurityProfile}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			origAdherence, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsAdherence}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			if origAdherence != "StrictAllComponents" {
-				g.Skip("TLS adherence must be preconfigured as StrictAllComponents for this test")
-			}
-
-			windowsNodeCount := len(getWindowsHostNames(oc))
-
-			defer func() {
-				g.By("Restore original apiserver TLS configuration")
-				o.Expect(restoreAPIServerTLSAndWait(oc, origAdherence, origTLSProfile, windowsNodeCount)).NotTo(o.HaveOccurred())
-			}()
-
-			g.By("Patch apiserver/cluster with Modern TLS security profile (TLS 1.3)")
-			o.Expect(ensureTLSProfileDiffersFromTarget(oc, "Modern")).NotTo(o.HaveOccurred())
-			profileStartTime := getWMCORestartState(oc)
-			err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("apiserver/cluster", "--type=merge",
-				"-p", `{"spec":{"tlsSecurityProfile":{"type":"Modern","modern":{}}}}`).Execute()
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Wait for WMCO pod to restart after TLS profile change")
-			restarted, restartErr := checkWMCORestarted(oc, profileStartTime)
-			o.Expect(restartErr).NotTo(o.HaveOccurred(), "WMCO did not restart after profile change")
-			o.Expect(restarted).To(o.BeTrue())
-			err = waitForDeploymentReady(oc, wmcoDeploymentName, wmcoNamespace, 5*time.Minute)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Verify new WMCO pod logs show TLS configuration with VersionTLS13")
-			err = waitForWMCOManagerTLSLogs(oc, "VersionTLS13", 2*time.Minute)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Verify Windows nodes remain Ready")
-			if windowsNodeCount > 0 {
-				waitWindowsNodesReady(oc, windowsNodeCount, 2*time.Minute)
-			}
-		})
-
-	// author: rrasouli@redhat.com
-	// Timeout budget: 2m checker + 11m optional alternate rollout + 11m Modern rollout +
-	// 11m Old rollout + 22m restoration + 4m transport readiness = 61m.
-	// Ginkgo has 9m command overhead; the runner has another 5m.
-	g.It("Author:rrasouli-Longduration-Critical-90119-[tls-adherence]-WMCO metrics endpoint enforces updated TLS profile after pod restart [Timeout:75m][Slow][Serial][Disruptive]",
-		g.SpecTimeout(70*time.Minute), func(ctx g.SpecContext) {
-
-			g.By("Save original apiserver TLS configuration")
-			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsSecurityProfile}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			origAdherence, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsAdherence}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			if origAdherence != "StrictAllComponents" {
-				g.Skip("TLS adherence must be preconfigured as StrictAllComponents for this test")
-			}
-			windowsNodeCount := len(getWindowsHostNames(oc))
-
-			checkerPod := createTLSCheckerPod(oc)
-			defer deleteTLSCheckerPod(oc, checkerPod)
-
-			defer func() {
-				o.Expect(restoreAPIServerTLSAndWait(oc, origAdherence, origTLSProfile, windowsNodeCount)).NotTo(o.HaveOccurred())
-			}()
-
-			g.By("Set Modern TLS profile with StrictAllComponents adherence")
-			o.Expect(ensureTLSProfileDiffersFromTarget(oc, "Modern")).NotTo(o.HaveOccurred())
-			wmcoStartTime := getWMCORestartState(oc)
-			err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("apiserver/cluster", "--type=merge",
-				"-p", `{"spec":{"tlsSecurityProfile":{"type":"Modern","modern":{}}}}`).Execute()
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			// Verify the field was actually set (kubectl warnings don't cause errors)
-			verifyAdherence, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsAdherence}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			if verifyAdherence != "StrictAllComponents" {
-				g.Skip("TLS adherence must be StrictAllComponents for this test")
-			}
-
-			g.By("Wait for WMCO pod to restart with Modern profile")
-			restarted, restartErr := checkWMCORestarted(oc, wmcoStartTime)
-			o.Expect(restartErr).NotTo(o.HaveOccurred())
-			o.Expect(restarted).To(o.BeTrue())
-			err = waitForDeploymentReady(oc, wmcoDeploymentName, wmcoNamespace, 5*time.Minute)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			wmcoPodIP, err := readyWMCOTLSEndpoint(ctx, oc, checkerPod)
-			o.Expect(err).NotTo(o.HaveOccurred())
-			e2e.Logf("WMCO pod IP: %s", wmcoPodIP)
-
-			g.By("Verify TLS 1.2 connection is refused with Modern profile (TLS 1.3 only)")
-			tls12Output, tlsErr := runTLSCheck(ctx, oc, checkerPod, wmcoPodIP, "9182", "-tls1_2")
-			o.Expect(tlsErr).NotTo(o.HaveOccurred())
-			o.Expect(isTLSTransportFailure(tls12Output)).To(o.BeFalse(), "TLS transport failure is not a protocol rejection")
-			e2e.Logf("TLS 1.2 output: %s", tls12Output)
-			o.Expect(tls12Output).To(o.SatisfyAny(
-				o.ContainSubstring("wrong version number"),
-				o.ContainSubstring("no protocols available"),
-				o.ContainSubstring("alert protocol version"),
-				o.ContainSubstring("SSL routines"),
-			), "TLS 1.2 connection should be refused when Modern profile is active")
-
-			g.By("Verify TLS 1.3 connection succeeds with Modern profile")
-			tls13Output, tlsErr := runTLSCheck(ctx, oc, checkerPod, wmcoPodIP, "9182", "-tls1_3")
-			o.Expect(tlsErr).NotTo(o.HaveOccurred())
-			o.Expect(isTLSTransportFailure(tls13Output)).To(o.BeFalse())
-			e2e.Logf("TLS 1.3 output: %s", tls13Output)
-			o.Expect(tls13Output).To(o.ContainSubstring("TLSv1.3"),
-				"TLS 1.3 connection should succeed when Modern profile is active")
-
-			g.By("Switch to Old TLS profile")
-			o.Expect(ensureTLSProfileDiffersFromTarget(oc, "Old")).NotTo(o.HaveOccurred())
-			oldProfileTime := getWMCORestartState(oc)
-			err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("apiserver/cluster", "--type=merge",
-				"-p", `{"spec":{"tlsSecurityProfile":{"type":"Old","old":{}}}}`).Execute()
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Wait for WMCO pod to restart with Old profile")
-			restarted, restartErr = checkWMCORestarted(oc, oldProfileTime)
-			o.Expect(restartErr).NotTo(o.HaveOccurred())
-			o.Expect(restarted).To(o.BeTrue())
-			err = waitForDeploymentReady(oc, wmcoDeploymentName, wmcoNamespace, 5*time.Minute)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			wmcoPodIP, err = readyWMCOTLSEndpoint(ctx, oc, checkerPod)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Verify TLS 1.2 connection succeeds with Old profile")
-			tls12OldOutput, tlsErr := runTLSCheck(ctx, oc, checkerPod, wmcoPodIP, "9182", "-tls1_2")
-			o.Expect(tlsErr).NotTo(o.HaveOccurred())
-			o.Expect(isTLSTransportFailure(tls12OldOutput)).To(o.BeFalse())
-			e2e.Logf("TLS 1.2 (Old profile) output: %s", tls12OldOutput)
-			o.Expect(tls12OldOutput).To(o.SatisfyAny(
-				o.ContainSubstring("TLSv1.2"),
-				o.ContainSubstring("Protocol  : TLSv1.2"),
-			), "TLS 1.2 connection should succeed when Old profile is active")
-		})
-
-	// author: rrasouli@redhat.com
-	// Timeout budget: 2m checker + 11m optional alternate rollout + 11m Custom rollout +
-	// 22m restoration + 2m transport readiness = 48m. Ginkgo has 12m command overhead;
-	// the runner has another 5m.
-	g.It("Author:rrasouli-Medium-90120-[tls-adherence]-WMCO metrics endpoint enforces Custom TLS profile with specific cipher suites [Timeout:65m][Serial][Disruptive]",
-		g.SpecTimeout(60*time.Minute), func(ctx g.SpecContext) {
-
-			g.By("Save original apiserver TLS configuration")
-			origTLSProfile, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsSecurityProfile}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			origAdherence, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsAdherence}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			if origAdherence != "StrictAllComponents" {
-				g.Skip("TLS adherence must be preconfigured as StrictAllComponents for this test")
-			}
-			windowsNodeCount := len(getWindowsHostNames(oc))
-
-			wmcoStartTime := getWMCORestartState(oc)
-
-			checkerPod := createTLSCheckerPod(oc)
-			defer deleteTLSCheckerPod(oc, checkerPod)
-
-			defer func() {
-				o.Expect(restoreAPIServerTLSAndWait(oc, origAdherence, origTLSProfile, windowsNodeCount)).NotTo(o.HaveOccurred())
-			}()
-
-			g.By("Set Custom TLS profile with StrictAllComponents adherence")
-			o.Expect(ensureTLSProfileDiffersFromTarget(oc, "Custom")).NotTo(o.HaveOccurred())
-			wmcoStartTime = getWMCORestartState(oc)
-			customPatch := `{"spec":{"tlsSecurityProfile":{"type":"Custom","custom":{"ciphers":["ECDHE-RSA-AES128-GCM-SHA256","ECDHE-ECDSA-AES128-GCM-SHA256"],"minTLSVersion":"VersionTLS12"}}}}`
-			err = oc.AsAdmin().WithoutNamespace().Run("patch").Args("apiserver/cluster", "--type=merge",
-				"-p", customPatch).Execute()
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			// Verify the field was actually set (kubectl warnings don't cause errors)
-			verifyAdherence, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-				"apiserver/cluster", "-o=jsonpath={.spec.tlsAdherence}").Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			if verifyAdherence != "StrictAllComponents" {
-				g.Skip("TLS adherence must be StrictAllComponents for this test")
-			}
-
-			g.By("Wait for WMCO pod to restart with Custom profile")
-			restarted, restartErr := checkWMCORestarted(oc, wmcoStartTime)
-			o.Expect(restartErr).NotTo(o.HaveOccurred())
-			o.Expect(restarted).To(o.BeTrue())
-			err = waitForDeploymentReady(oc, wmcoDeploymentName, wmcoNamespace, 5*time.Minute)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Verify WMCO logs show TLS configuration with custom cipher count")
-			logs, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args(
-				wmcoDeployment, "-n", wmcoNamespace).Output()
-			o.Expect(err).NotTo(o.HaveOccurred())
-			o.Expect(logs).To(o.ContainSubstring("TLS configuration loaded"))
-
-			wmcoPodIP, err := readyWMCOTLSEndpoint(ctx, oc, checkerPod)
-			o.Expect(err).NotTo(o.HaveOccurred())
-
-			g.By("Verify the negotiated cipher is one of the two specified ciphers")
-			tlsOutput, tlsErr := runTLSCheck(ctx, oc, checkerPod, wmcoPodIP, "9182", "-tls1_2")
-			o.Expect(tlsErr).NotTo(o.HaveOccurred())
-			o.Expect(isTLSTransportFailure(tlsOutput)).To(o.BeFalse())
-			e2e.Logf("TLS check output: %s", tlsOutput)
-			o.Expect(isAllowedCustomTLSCipher(tlsOutput)).To(o.BeTrue(),
-				"Negotiated cipher should be one of the two specified custom ciphers")
-
-			g.By("Check WMCO pod logs for any unsupported cipher warnings")
-			if strings.Contains(logs, "unsupportedCiphers") {
-				e2e.Logf("WMCO reported unsupported ciphers (informational)")
-			}
-		})
 	// author rrasouli@redhat.com
 	g.It("Longduration-Author:rrasouli-NonPreRelease-High-37096-Schedule Windows workloads with cluster running multiple Windows OS variants [Slow][Disruptive][platform:aws][platform:azure][Timeout:45m]", func() {
-		if isNone(oc) {
+		if IsNone(oc) {
 			g.Skip("platform none does not support scaling up machines")
 		}
-		if iaasPlatform != "azure" && iaasPlatform != "aws" {
+		if IaasPlatform != "azure" && IaasPlatform != "aws" {
 			// vSphere and GCP only publish a single Windows Server image.
 			g.Skip("Only Azure and AWS are supporting multiple operating systems, skipping")
 		}
@@ -2823,10 +2555,10 @@ spec:
 		// otherwise the other supported Windows Server version of the cluster on Azure.
 		secondaryImage, ok := getConfigMapDataIfPresent(oc, wincTestCM, secondaryWindowsImageKey, defaultNamespace)
 		if !ok {
-			secondaryImage, ok = azureSecondaryWindowsImage(oc, iaasPlatform)
+			secondaryImage, ok = azureSecondaryWindowsImage(oc, IaasPlatform)
 		}
 		if !ok {
-			secondaryImage, ok = awsSecondaryWindowsImage(oc, iaasPlatform)
+			secondaryImage, ok = awsSecondaryWindowsImage(oc, IaasPlatform)
 		}
 		if !ok {
 			// The override above stays available for manual runs. OTE provides no secondary AMI,
@@ -2835,12 +2567,12 @@ spec:
 			g.Skip("no secondary Windows image is available: the AWS AMI lookup found none and " +
 				"Azure has no second SKU; set " + wincTestCM + "/" + secondaryWindowsImageKey + " to override")
 		}
-		// The container image is always the Windows Server 2022 one (windowsDebugImage): there is no
+		// The container image is always the Windows Server 2022 one (WindowsDebugImage): there is no
 		// mcr.microsoft.com/powershell nanoserver-ltsc2025 tag, and the 2022 image runs on a 2025
 		// node. The ConfigMap override remains for manual runs.
 		secondaryContainerImage, ok := getConfigMapDataIfPresent(oc, wincTestCM, secondaryWindowsContainerImageKey, defaultNamespace)
 		if !ok {
-			secondaryContainerImage = windowsDebugImage
+			secondaryContainerImage = WindowsDebugImage
 		}
 
 		// A machine-backed Windows node joins only after the cluster machine approver approves its
@@ -2853,9 +2585,9 @@ spec:
 			"the machine approver in %s has no ready replica; a new Windows Machine cannot join", machineApproverNamespace)
 
 		g.By("Creating a Windows MachineSet with the secondary Windows OS image")
-		machineSetName := createWindowsMachineSetWithImage(oc, iaasPlatform, "winsecond", secondaryImage)
+		machineSetName := createWindowsMachineSetWithImage(oc, IaasPlatform, "winsecond", secondaryImage)
 		defer func() {
-			if err := deleteResourceAndWait(oc, "machinesets.machine.openshift.io", machineSetName, mcoNamespace); err != nil {
+			if err := DeleteResourceAndWait(oc, "machinesets.machine.openshift.io", machineSetName, mcoNamespace); err != nil {
 				e2e.Logf("Warning: failed to delete MachineSet %s: %v", machineSetName, err)
 			}
 		}()
@@ -2893,138 +2625,30 @@ spec:
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		namespace := "winc-37096"
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		// The container image is pinned to the secondary OS build so the workload can only be
 		// scheduled on the node provisioned from the secondary Windows image.
 		g.By(fmt.Sprintf("Creating a Windows workload pinned to Windows build %s", buildID))
-		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
-			Name:         windowsWorkloads,
+		manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{
+			Name:         WindowsWorkloads,
 			Namespace:    namespace,
 			Image:        secondaryContainerImage,
 			NodeSelector: "node.kubernetes.io/windows-build: " + buildID,
 		})
-		o.Expect(createResourceFromString(oc, namespace, manifest)).NotTo(o.HaveOccurred())
-		o.Expect(waitForDeploymentReady(oc, windowsWorkloads, namespace, 5*time.Minute)).NotTo(o.HaveOccurred())
+		o.Expect(CreateResourceFromString(oc, namespace, manifest)).NotTo(o.HaveOccurred())
+		o.Expect(WaitForDeploymentReady(oc, WindowsWorkloads, namespace, 5*time.Minute)).NotTo(o.HaveOccurred())
 
 		g.By("Scaling the workload up to 5 and checking every replica lands on the secondary OS node")
-		o.Expect(scaleDeployment(oc, windowsWorkloads, 5, namespace)).NotTo(o.HaveOccurred())
-		podHostIPs, err := getWorkloadsHostIP(oc, windowsWorkloads, namespace)
+		o.Expect(ScaleDeployment(oc, WindowsWorkloads, 5, namespace)).NotTo(o.HaveOccurred())
+		podHostIPs, err := getWorkloadsHostIP(oc, WindowsWorkloads, namespace)
 		o.Expect(err).NotTo(o.HaveOccurred())
-		o.Expect(podHostIPs).NotTo(o.BeEmpty(), "No pods found for deployment %s", windowsWorkloads)
+		o.Expect(podHostIPs).NotTo(o.BeEmpty(), "No pods found for deployment %s", WindowsWorkloads)
 		for _, hostIP := range podHostIPs {
 			e2e.Logf("Pod host IP is %v, node IP is %v", hostIP, machineIPs[0])
 			o.Expect(hostIP).To(o.Equal(machineIPs[0]), "Windows workloads did not bootstrap on the same host")
 		}
-	})
-
-	// author jfrancoa@redhat.com
-	g.It("Longduration-Author:jfrancoa-NonPreRelease-Medium-37086-Install wmco in a namespace other than recommended [Serial][Disruptive][Timeout:60m]", func() {
-		if isNone(oc) {
-			g.Skip("Platform none does not support Machine API")
-		}
-		// The operator is reinstalled in the same namespace the workloads use, named after the test
-		// case like every other migrated test, so the whole case owns one namespace.
-		customNamespace := "winc-37086"
-
-		// The CatalogSource and its index image are read before the uninstall so WMCO can be
-		// reinstalled, and finally restored, from the same source without any FBC input.
-		source, sourceNamespace, channel, installedByOLM, subscriptionErr := wmcoSubscription(oc, wmcoNamespace)
-		o.Expect(subscriptionErr).NotTo(o.HaveOccurred())
-		if !installedByOLM {
-			g.Skip("WMCO is not installed from an OLM Subscription, skipping the namespace reinstall test")
-		}
-		// OLM serves a CatalogSource to Subscriptions in its own namespace, plus the global
-		// openshift-marketplace namespace. WMCO CI installs the operator with
-		// operator-sdk run packagemanifests, whose CatalogSource points at a registry server in the
-		// operator namespace, so the reinstall needs a CatalogSource of its own in the target
-		// namespace that points at that same registry. Without one the Subscription cannot resolve
-		// the package once the original operator has been removed.
-		originalSource, originalSourceNamespace := source, sourceNamespace
-		catalogAddress, catalogImage := "", ""
-		if sourceNamespace != marketplaceNamespace {
-			var backingErr error
-			catalogAddress, catalogImage, backingErr = catalogSourceBacking(oc, source, sourceNamespace)
-			o.Expect(backingErr).NotTo(o.HaveOccurred())
-			source = reinstallCatalogSource
-			sourceNamespace = customNamespace
-		}
-		machineSetName := getWindowsMachineSetName(oc, defaultWindowsMS, iaasPlatform, getAvailabilityZone(oc))
-		originalReplicas, err := getMachineSetReplicas(oc, machineSetName)
-		o.Expect(err).NotTo(o.HaveOccurred())
-		privateKeyPath := extractPrivateKeyToFile(oc)
-		defer os.Remove(privateKeyPath)
-
-		// Register the restore before mutating the cluster: a failed attempt must not leave the
-		// cluster without an operator.
-		defer func() {
-			g.By("Restoring WMCO in its recommended namespace")
-			// A cleanup failure must not stop the rest of the restore: the cluster would be left
-			// without an operator or with the MachineSet at zero replicas.
-			cleanupErr := uninstallWMCOWithError(oc, customNamespace, true)
-			if cleanupErr != nil {
-				e2e.Logf("Warning: failed to clean up %s: %v", customNamespace, cleanupErr)
-			}
-			installWMCO(oc, wmcoNamespace, originalSource, originalSourceNamespace, channel, privateKeyPath)
-			scaleWindowsMachineSet(oc, machineSetName, 30, originalReplicas, false)
-			waitForMachineSetNodesReady(oc, machineSetName, originalReplicas, 25*time.Minute)
-			if cleanupErr != nil {
-				e2e.Logf("Warning: cleanup of %s failed, the cluster may need manual cleanup: %v", customNamespace, cleanupErr)
-			}
-		}()
-
-		g.By("Scaling down the Windows MachineSet to 0")
-		scaleWindowsMachineSet(oc, machineSetName, 20, 0, false)
-
-		g.By(fmt.Sprintf("Uninstalling WMCO from the recommended namespace %s", wmcoNamespace))
-		uninstallWMCO(oc, wmcoNamespace, false)
-
-		createProject(oc, customNamespace)
-		switch {
-		case catalogAddress != "":
-			g.By(fmt.Sprintf("Creating CatalogSource %s in %s from the CI registry", source, customNamespace))
-			o.Expect(createResourceFromString(oc, customNamespace,
-				generateCatalogSourceYAML(source, customNamespace, catalogAddress, "Windows Machine Config Operator"))).
-				NotTo(o.HaveOccurred())
-			o.Expect(waitForCatalogSourceReady(oc, customNamespace, source, 5*time.Minute)).NotTo(o.HaveOccurred(),
-				"CatalogSource %s did not become ready in namespace %s", source, customNamespace)
-		case catalogImage != "":
-			// A bundle install publishes its packages through an image-backed catalog. The copy keeps
-			// that form: OLM cannot resolve the original, which lives outside openshift-marketplace.
-			g.By(fmt.Sprintf("Creating image-backed CatalogSource %s in %s", source, customNamespace))
-			o.Expect(createResourceFromString(oc, customNamespace,
-				generateCatalogSourceImageYAML(source, customNamespace, catalogImage, "Windows Machine Config Operator"))).
-				NotTo(o.HaveOccurred())
-			o.Expect(waitForCatalogSourceReady(oc, customNamespace, source, 5*time.Minute)).NotTo(o.HaveOccurred(),
-				"CatalogSource %s did not become ready in namespace %s", source, customNamespace)
-		}
-		installWMCO(oc, customNamespace, source, sourceNamespace, channel, privateKeyPath)
-
-		g.By("Force restarting WMCO to verify its RBAC works outside the recommended namespace")
-		o.Expect(scaleDeployment(oc, wmcoDeploymentName, 0, customNamespace)).NotTo(o.HaveOccurred())
-		o.Expect(scaleDeployment(oc, wmcoDeploymentName, 1, customNamespace)).NotTo(o.HaveOccurred())
-
-		g.By("Scaling the Windows MachineSet up with WMCO running in the custom namespace")
-		// The MachineSet's own nodes are counted, not every Windows node: the creation test
-		// leaves its own MachineSet behind, and those nodes are Ready without any Machine of
-		// this set having joined.
-		scaleWindowsMachineSet(oc, machineSetName, 30, 2, false)
-		waitForMachineSetNodesReady(oc, machineSetName, 2, 25*time.Minute)
-
-		g.By("Scheduling Windows workloads with WMCO running in the custom namespace")
-		// installWMCO already created this namespace with the pod security labels WMCO needs, so it is
-		// not created again here.
-		namespace := customNamespace
-		defer deleteProject(oc, namespace)
-		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
-			Name:      windowsWorkloads,
-			Namespace: namespace,
-			Image:     windowsDebugImage,
-		})
-		o.Expect(createResourceFromString(oc, namespace, manifest)).NotTo(o.HaveOccurred())
-		o.Expect(waitForDeploymentReady(oc, windowsWorkloads, namespace, 10*time.Minute)).NotTo(o.HaveOccurred())
-		o.Expect(scaleDeployment(oc, windowsWorkloads, 10, namespace)).NotTo(o.HaveOccurred())
 	})
 
 	// author rrasouli@redhat.com
@@ -3039,12 +2663,12 @@ spec:
 		// reference still resolves to the cluster's local registry.
 		image, ok := getConfigMapDataIfPresent(oc, wincTestCM, primaryDisconnectedImageKey, defaultNamespace)
 		if !ok {
-			image = windowsDebugImage
+			image = WindowsDebugImage
 		}
 
 		namespace := "winc-74760"
-		defer deleteProject(oc, namespace)
-		createProject(oc, namespace)
+		defer DeleteProject(oc, namespace)
+		CreateProject(oc, namespace)
 
 		g.By("Copying the cluster pull secret into the test namespace")
 		pullSecretData, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("secret", "pull-secret",
@@ -3066,19 +2690,19 @@ spec:
 		o.Expect(err).NotTo(o.HaveOccurred(), "Unable to create pull-secret in %s", namespace)
 
 		g.By("Creating a Windows workload pulling its image from the disconnected registry")
-		manifest := generateWindowsWebServerYAML(windowsWebServerConfig{
-			Name:             windowsWorkloads,
+		manifest := GenerateWindowsWebServerYAML(WindowsWebServerConfig{
+			Name:             WindowsWorkloads,
 			Namespace:        namespace,
 			Image:            image,
 			ImagePullSecret:  "pull-secret",
 			MultilineCommand: true,
 		})
-		o.Expect(createResourceFromString(oc, namespace, manifest)).NotTo(o.HaveOccurred())
-		o.Expect(waitForDeploymentReady(oc, windowsWorkloads, namespace, 5*time.Minute)).NotTo(o.HaveOccurred())
+		o.Expect(CreateResourceFromString(oc, namespace, manifest)).NotTo(o.HaveOccurred())
+		o.Expect(WaitForDeploymentReady(oc, WindowsWorkloads, namespace, 5*time.Minute)).NotTo(o.HaveOccurred())
 
 		g.By("Scaling the workload up and back down")
-		o.Expect(scaleDeployment(oc, windowsWorkloads, 5, namespace)).NotTo(o.HaveOccurred(), "Failed to scale up the deployment")
-		o.Expect(scaleDeployment(oc, windowsWorkloads, 1, namespace)).NotTo(o.HaveOccurred(), "Failed to scale down the deployment")
+		o.Expect(ScaleDeployment(oc, WindowsWorkloads, 5, namespace)).NotTo(o.HaveOccurred(), "Failed to scale up the deployment")
+		o.Expect(ScaleDeployment(oc, WindowsWorkloads, 1, namespace)).NotTo(o.HaveOccurred(), "Failed to scale down the deployment")
 	})
 
 })

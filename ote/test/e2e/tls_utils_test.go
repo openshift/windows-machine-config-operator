@@ -578,8 +578,8 @@ func TestWMCOTLSEndpointReadiness(t *testing.T) {
 			}
 		})
 	}
-	if isAllowedCustomTLSCipher("CONNECTED(1)\nCipher: WRONG") ||
-		!isAllowedCustomTLSCipher("CONNECTED(1)\nCipher: ECDHE-RSA-AES128-GCM-SHA256") {
+	if IsAllowedCustomTLSCipher("CONNECTED(1)\nCipher: WRONG") ||
+		!IsAllowedCustomTLSCipher("CONNECTED(1)\nCipher: ECDHE-RSA-AES128-GCM-SHA256") {
 		t.Fatal("a completed handshake with the wrong cipher must fail immediately")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
