@@ -24,7 +24,7 @@ import (
 // testHostProcessLogRetryConfig provides short retry timing for log-read unit tests.
 // It keeps the production attempt limit while shortening deadlines and removing the retry delay.
 func testHostProcessLogRetryConfig() hostProcessLogRetryConfig {
-	config := defaultHostProcessLogRetryConfig()
+	config := DefaultHostProcessLogRetryConfig()
 	config.overallTimeout = time.Second
 	config.perRequestTimeout = 100 * time.Millisecond
 	config.retryDelay = 0
@@ -36,7 +36,7 @@ func testHostProcessLogRetryConfig() hostProcessLogRetryConfig {
 func TestHostProcessLogRetryBounds(t *testing.T) {
 	t.Parallel()
 
-	config := defaultHostProcessLogRetryConfig()
+	config := DefaultHostProcessLogRetryConfig()
 	assert.Equal(t, 5, config.maxAttempts)
 	assert.Equal(t, 90*time.Second, config.overallTimeout)
 	assert.Equal(t, 10*time.Second, config.perRequestTimeout)
@@ -45,7 +45,7 @@ func TestHostProcessLogRetryBounds(t *testing.T) {
 // TestRunHostProcessPSLegacySignaturePreserved checks compatibility with the original runner type.
 // The variadic completion argument and string/error results must remain assignable to existing callers.
 func TestRunHostProcessPSLegacySignaturePreserved(t *testing.T) {
-	var legacyRunner func(*exutil.CLI, string, string, string, ...bool) (string, error) = runHostProcessPS
+	var legacyRunner func(*exutil.CLI, string, string, string, ...bool) (string, error) = RunHostProcessPS
 	assert.NotNil(t, legacyRunner)
 }
 
@@ -84,7 +84,7 @@ func TestIsTransientHostProcessAPIError(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, test.transient, isTransientHostProcessAPIError(test.err))
+			assert.Equal(t, test.transient, IsTransientHostProcessAPIError(test.err))
 		})
 	}
 }
@@ -114,7 +114,7 @@ func TestIsTransientHostProcessAPIErrorPrecedence(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, test.transient, baselineIsTransientHostProcessAPIError(test.err))
-			assert.Equal(t, test.transient, isTransientHostProcessAPIError(test.err))
+			assert.Equal(t, test.transient, IsTransientHostProcessAPIError(test.err))
 		})
 	}
 }
@@ -169,7 +169,7 @@ func TestIsTransientHostProcessAPIErrorBaselineEquivalence(t *testing.T) {
 	check := func(t *testing.T, err error) {
 		t.Helper()
 		comparisons++
-		assert.Equal(t, baselineIsTransientHostProcessAPIError(err), isTransientHostProcessAPIError(err))
+		assert.Equal(t, baselineIsTransientHostProcessAPIError(err), IsTransientHostProcessAPIError(err))
 	}
 	check(t, nil)
 	for _, message := range messages {
@@ -256,7 +256,7 @@ func TestRetrieveHostProcessLogsRetriesTransientTLSFailure(t *testing.T) {
 	t.Parallel()
 
 	attempts := 0
-	output, err := retrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
+	output, err := RetrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, errors.New("net/http: TLS handshake timeout")
@@ -275,7 +275,7 @@ func TestRetrieveHostProcessLogsRecovers(t *testing.T) {
 	t.Parallel()
 
 	attempts := 0
-	output, err := retrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
+	output, err := RetrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
 		attempts++
 		_, hasDeadline := ctx.Deadline()
 		assert.True(t, hasDeadline)
@@ -298,7 +298,7 @@ func TestRetrieveHostProcessLogsExhaustsAttempts(t *testing.T) {
 	config := testHostProcessLogRetryConfig()
 	config.maxAttempts = 3
 	attempts := 0
-	_, err := retrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
+	_, err := RetrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
 		attempts++
 		return nil, fmt.Errorf("temporary transport failure: %w", syscall.ECONNRESET)
 	}, config)
@@ -332,7 +332,7 @@ func TestRetrieveHostProcessLogsStopsOnTerminalErrors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			attempts := 0
-			_, err := retrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
+			_, err := RetrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
 				attempts++
 				return nil, test.err
 			}, testHostProcessLogRetryConfig())
@@ -353,7 +353,7 @@ func TestRetrieveHostProcessLogsHonorsPerRequestTimeout(t *testing.T) {
 	config.perRequestTimeout = 20 * time.Millisecond
 	attempts := 0
 
-	_, err := retrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
+	_, err := RetrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
 		attempts++
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -371,7 +371,7 @@ func TestRetrieveHostProcessLogsHonorsOverallDeadline(t *testing.T) {
 	config.overallTimeout = 25 * time.Millisecond
 	config.retryDelay = time.Second
 	attempts := 0
-	_, err := retrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
+	_, err := RetrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
 		attempts++
 		return nil, fmt.Errorf("temporary transport failure: %w", syscall.ECONNRESET)
 	}, config)
@@ -390,7 +390,7 @@ func TestRetrieveHostProcessLogsRejectsLateSuccess(t *testing.T) {
 	config.maxAttempts = 1
 	config.perRequestTimeout = 5 * time.Millisecond
 
-	output, err := retrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
+	output, err := RetrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
 		<-ctx.Done()
 		return []byte("late output must not be accepted"), nil
 	}, config)
@@ -408,7 +408,7 @@ func TestRetrieveHostProcessLogsHonorsCallerCancellation(t *testing.T) {
 	attempts := 0
 
 	go func() {
-		_, err := retrieveHostProcessLogs(ctx, func(requestCtx context.Context) ([]byte, error) {
+		_, err := RetrieveHostProcessLogs(ctx, func(requestCtx context.Context) ([]byte, error) {
 			attempts++
 			close(started)
 			<-requestCtx.Done()
@@ -434,7 +434,7 @@ func TestFailedHostProcessCommandAfterLogRecovery(t *testing.T) {
 	t.Parallel()
 
 	attempts := 0
-	logOutput, logErr := retrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
+	logOutput, logErr := RetrieveHostProcessLogs(context.Background(), func(context.Context) ([]byte, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, fmt.Errorf("temporary transport failure: %w", syscall.ECONNRESET)
@@ -485,7 +485,7 @@ func TestHostProcessLifecycleLogsTerminationWithoutPayloads(t *testing.T) {
 		}},
 	}}
 
-	lines := (&hostProcessPodState{}).observe(pod, when.Add(4*time.Second))
+	lines := (&HostProcessPodState{}).observe(pod, when.Add(4*time.Second))
 
 	require.Len(t, lines, 1)
 	assert.Contains(t, lines[0], "phase=Failed")
@@ -527,7 +527,7 @@ func TestHostProcessLifecycleSnapshotBoundsCollectionAndOutput(t *testing.T) {
 		}
 	}
 
-	lines := (&hostProcessPodState{}).observe(pod, when.Add(time.Second))
+	lines := (&HostProcessPodState{}).observe(pod, when.Add(time.Second))
 
 	require.Len(t, lines, 1)
 	assert.LessOrEqual(t, len(lines[0]), hostProcessSnapshotMaxBytes)
@@ -559,7 +559,7 @@ func TestHostProcessLifecycleSnapshotCapsStatusSearch(t *testing.T) {
 		}},
 	}
 
-	line := formatHostProcessPodSnapshot("observed", newHostProcessPodSnapshot(pod, time.Now()))
+	line := formatHostProcessPodSnapshot("observed", NewHostProcessPodSnapshot(pod, time.Now()))
 
 	assert.LessOrEqual(t, len(line), hostProcessSnapshotMaxBytes)
 	assert.Contains(t, line, "containerStatus=missing")
@@ -585,7 +585,7 @@ func TestBoundHostProcessSnapshotOutputHasExactLimitAndMarker(t *testing.T) {
 func TestHostProcessLifecycleSuppressesRepeatedReadFailures(t *testing.T) {
 	t.Parallel()
 
-	state := &hostProcessPodState{}
+	state := &HostProcessPodState{}
 	first := state.observeReadFailure(apierrors.NewServiceUnavailable("free-form server response"))
 	repeated := state.observeReadFailure(apierrors.NewServiceUnavailable("different server response"))
 	canceled := state.observeReadFailure(context.Canceled)
@@ -716,7 +716,7 @@ func TestCollectHostProcessEventDiagnosticsReportsUnavailableAndEmpty(t *testing
 }
 
 // TestCollectHostProcessEventDiagnosticsRejectsLateSuccess checks expired event-query responses.
-// A successful response returned after context expiry is replaced by a timeout summary rather than displayed.
+// A successful response returned after context expiry is replaced by a timeout Summary rather than displayed.
 func TestCollectHostProcessEventDiagnosticsRejectsLateSuccess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 	defer cancel()
@@ -740,9 +740,9 @@ func TestHostProcessDiagnosticsDoNotMaskCompletionFailure(t *testing.T) {
 
 	originalErr := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "hostprocess-pod", errors.New("denied"))
 	var diagnosticLines []string
-	_, waitErr := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
+	_, waitErr := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
 		func(context.Context) (*corev1.Pod, error) { return nil, originalErr },
-		&hostProcessPodState{}, nil, func(ctx context.Context, uid types.UID) {
+		&HostProcessPodState{}, nil, func(ctx context.Context, uid types.UID) {
 			diagnosticLines = collectHostProcessEventDiagnostics(ctx, "test-namespace", uid,
 				func(context.Context, metav1.ListOptions) (*corev1.EventList, error) {
 					return nil, apierrors.NewServiceUnavailable("diagnostic service failed")
@@ -761,7 +761,7 @@ func TestHostProcessDiagnosticsDoNotMaskCompletionFailure(t *testing.T) {
 // testHostProcessCompletionConfig provides fast completion polling for unit tests.
 // It shortens poll/read budgets and uses a three-error limit without changing the production defaults.
 func testHostProcessCompletionConfig() hostProcessCompletionConfig {
-	config := defaultHostProcessCompletionConfig()
+	config := DefaultHostProcessCompletionConfig()
 	config.overallTimeout = 200 * time.Millisecond
 	config.pollInterval = time.Millisecond
 	config.perRequestTimeout = 20 * time.Millisecond
@@ -774,7 +774,7 @@ func testHostProcessCompletionConfig() hostProcessCompletionConfig {
 func TestHostProcessCompletionBounds(t *testing.T) {
 	t.Parallel()
 
-	config := defaultHostProcessCompletionConfig()
+	config := DefaultHostProcessCompletionConfig()
 	assert.Equal(t, 10*time.Minute, config.overallTimeout)
 	assert.Equal(t, time.Second, config.pollInterval)
 	assert.Equal(t, 10*time.Second, config.perRequestTimeout)
@@ -791,8 +791,8 @@ func TestWaitForHostProcessPodCompletionExitsWhenObservedPodDisappears(t *testin
 	pods := schema.GroupResource{Resource: "pods"}
 	calls := 0
 	diagnosticCalls := 0
-	state := &hostProcessPodState{}
-	_, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "original-uid",
+	state := &HostProcessPodState{}
+	_, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "original-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			calls++
 			if calls == 1 {
@@ -822,11 +822,11 @@ func TestWaitForHostProcessPodCompletionFirstLookupMissing(t *testing.T) {
 	calls := 0
 	diagnosticCalls := 0
 	var logLines []string
-	_, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
+	_, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			calls++
 			return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "hostprocess-pod")
-		}, &hostProcessPodState{}, func(lines []string) {
+		}, &HostProcessPodState{}, func(lines []string) {
 			logLines = append(logLines, lines...)
 		}, func(_ context.Context, uid types.UID) {
 			diagnosticCalls++
@@ -849,9 +849,9 @@ func TestWaitForHostProcessPodCompletionRejectsChangedUID(t *testing.T) {
 
 	calls := 0
 	diagnosticCalls := 0
-	state := &hostProcessPodState{}
+	state := &HostProcessPodState{}
 	var logLines []string
-	_, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "original-uid",
+	_, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "original-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			calls++
 			if calls == 1 {
@@ -883,12 +883,12 @@ func TestWaitForHostProcessPodCompletionBoundsStalledRequest(t *testing.T) {
 	config := testHostProcessCompletionConfig()
 	config.maxConsecutiveReadErrors = 2
 	calls := 0
-	_, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
+	_, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
 		func(ctx context.Context) (*corev1.Pod, error) {
 			calls++
 			<-ctx.Done()
 			return nil, ctx.Err()
-		}, &hostProcessPodState{}, nil, nil, config)
+		}, &HostProcessPodState{}, nil, nil, config)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -904,12 +904,12 @@ func TestWaitForHostProcessPodCompletionRejectsLateSuccess(t *testing.T) {
 	config.perRequestTimeout = 5 * time.Millisecond
 	calls := 0
 
-	phase, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
+	phase, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
 		func(ctx context.Context) (*corev1.Pod, error) {
 			calls++
 			<-ctx.Done()
 			return testHostProcessPod("created-uid", corev1.PodSucceeded, time.Now()), nil
-		}, &hostProcessPodState{}, nil, nil, config)
+		}, &HostProcessPodState{}, nil, nil, config)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Equal(t, corev1.PodUnknown, phase)
@@ -922,11 +922,11 @@ func TestWaitForHostProcessPodCompletionStopsAfterFiniteTransientErrors(t *testi
 	t.Parallel()
 
 	calls := 0
-	_, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
+	_, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			calls++
 			return nil, apierrors.NewServiceUnavailable("temporary failure")
-		}, &hostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
+		}, &HostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "3 consecutive times")
@@ -939,7 +939,7 @@ func TestWaitForHostProcessPodCompletionResetsTransientErrorCount(t *testing.T) 
 	t.Parallel()
 
 	calls := 0
-	phase, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
+	phase, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			calls++
 			switch calls {
@@ -950,7 +950,7 @@ func TestWaitForHostProcessPodCompletionResetsTransientErrorCount(t *testing.T) 
 			default:
 				return testHostProcessPod("pod-uid", corev1.PodSucceeded, time.Now()), nil
 			}
-		}, &hostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
+		}, &HostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
 
 	require.NoError(t, err)
 	assert.Equal(t, corev1.PodSucceeded, phase)
@@ -965,10 +965,10 @@ func TestWaitForHostProcessPodCompletionEnforcesOverallDeadline(t *testing.T) {
 	config := testHostProcessCompletionConfig()
 	config.overallTimeout = 30 * time.Millisecond
 	diagnosticCalls := 0
-	_, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
+	_, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			return testHostProcessPod("pod-uid", corev1.PodRunning, time.Now()), nil
-		}, &hostProcessPodState{}, nil, func(ctx context.Context, uid types.UID) {
+		}, &HostProcessPodState{}, nil, func(ctx context.Context, uid types.UID) {
 			diagnosticCalls++
 			assert.Equal(t, types.UID("pod-uid"), uid)
 			_, hasDeadline := ctx.Deadline()
@@ -988,12 +988,12 @@ func TestWaitForHostProcessPodCompletionHonorsCallerCancellation(t *testing.T) {
 	result := make(chan error, 1)
 
 	go func() {
-		_, err := waitForHostProcessPodCompletion(ctx, "hostprocess-pod", "created-uid",
+		_, err := WaitForHostProcessPodCompletion(ctx, "hostprocess-pod", "created-uid",
 			func(requestCtx context.Context) (*corev1.Pod, error) {
 				close(requestStarted)
 				<-requestCtx.Done()
 				return nil, requestCtx.Err()
-			}, &hostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
+			}, &HostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
 		result <- err
 	}()
 	<-requestStarted
@@ -1013,12 +1013,12 @@ func TestWaitForHostProcessPodCompletionFailsFastOnForbidden(t *testing.T) {
 	t.Parallel()
 
 	calls := 0
-	_, err := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
+	_, err := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "created-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			calls++
 			return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "hostprocess-pod",
 				errors.New("denied"))
-		}, &hostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
+		}, &HostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
 
 	require.Error(t, err)
 	assert.True(t, apierrors.IsForbidden(err))
@@ -1030,10 +1030,10 @@ func TestWaitForHostProcessPodCompletionFailsFastOnForbidden(t *testing.T) {
 func TestFailedHostProcessCompletionPreservesCommandFailure(t *testing.T) {
 	t.Parallel()
 
-	phase, waitErr := waitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
+	phase, waitErr := WaitForHostProcessPodCompletion(context.Background(), "hostprocess-pod", "pod-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			return testHostProcessPod("pod-uid", corev1.PodFailed, time.Now()), nil
-		}, &hostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
+		}, &HostProcessPodState{}, nil, nil, testHostProcessCompletionConfig())
 	require.NoError(t, waitErr)
 
 	logErr := errors.New("log retrieval failed")
@@ -1050,7 +1050,7 @@ func TestNewHostProcessPodMatchesOcRunShape(t *testing.T) {
 	pod := newHostProcessPod("hostprocess-pod", "windows-node", "test-image", "Get-Service kubelet")
 
 	assert.Equal(t, "hostprocess-pod", pod.Name)
-	assert.Equal(t, wmcoNamespace, pod.Namespace)
+	assert.Equal(t, WMCONamespace, pod.Namespace)
 	assert.Equal(t, map[string]string{"run": "hostprocess-pod"}, pod.Labels)
 	assert.Empty(t, pod.Annotations)
 	require.Len(t, pod.Spec.Containers, 1)
@@ -1081,7 +1081,7 @@ func TestNewHostProcessPodMatchesOcRunShape(t *testing.T) {
 // The original pod object receives a deadline-bearing context, and the returned creation UID is retained.
 func TestCreateHostProcessPodPreservesUIDAndBoundsRequest(t *testing.T) {
 	wanted := newHostProcessPod("hostprocess-pod", "windows-node", "test-image", "safe-command")
-	created, err := createHostProcessPod(context.Background(), wanted,
+	created, err := CreateHostProcessPod(context.Background(), wanted,
 		func(ctx context.Context, received *corev1.Pod) (*corev1.Pod, error) {
 			_, hasDeadline := ctx.Deadline()
 			assert.True(t, hasDeadline)
@@ -1106,7 +1106,7 @@ func TestCreateHostProcessPodRejectsLateSuccessAfterCallerCancellation(t *testin
 	}
 	result := make(chan createResult, 1)
 	go func() {
-		pod, err := createHostProcessPod(ctx, &corev1.Pod{}, func(requestCtx context.Context, _ *corev1.Pod) (*corev1.Pod, error) {
+		pod, err := CreateHostProcessPod(ctx, &corev1.Pod{}, func(requestCtx context.Context, _ *corev1.Pod) (*corev1.Pod, error) {
 			close(requestStarted)
 			<-requestCtx.Done()
 			return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "late-uid"}}, nil
@@ -1130,7 +1130,7 @@ func TestCreateHostProcessPodRejectsLateSuccessAfterCallerCancellation(t *testin
 // Only one request is made, and the returned error exposes a safe category rather than free-form server details.
 func TestCreateHostProcessPodSanitizesAPIErrorsWithoutRetry(t *testing.T) {
 	calls := 0
-	_, err := createHostProcessPod(context.Background(), &corev1.Pod{},
+	_, err := CreateHostProcessPod(context.Background(), &corev1.Pod{},
 		func(context.Context, *corev1.Pod) (*corev1.Pod, error) {
 			calls++
 			return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "hostprocess-pod",
@@ -1148,7 +1148,7 @@ func TestCreateHostProcessPodSanitizesAPIErrorsWithoutRetry(t *testing.T) {
 // The created object and UID remain available while unsafe API error details are replaced by a category.
 func TestCreateHostProcessPodPreservesUIDWithSanitizedAPIError(t *testing.T) {
 	createdPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "created-uid"}}
-	created, err := createHostProcessPod(context.Background(), &corev1.Pod{},
+	created, err := CreateHostProcessPod(context.Background(), &corev1.Pod{},
 		func(context.Context, *corev1.Pod) (*corev1.Pod, error) {
 			return createdPod, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "hostprocess-pod",
 				errors.New("PowerShell secret output"))
@@ -1170,7 +1170,7 @@ func TestCleanupHostProcessPodUsesIndependentContextAndUIDPrecondition(t *testin
 	require.ErrorIs(t, callerCtx.Err(), context.Canceled)
 
 	calls := 0
-	err := cleanupHostProcessPod("hostprocess-pod", "created-uid",
+	err := CleanupHostProcessPod("hostprocess-pod", "created-uid",
 		func(ctx context.Context, name string, options metav1.DeleteOptions) error {
 			calls++
 			assert.NoError(t, ctx.Err(), "cleanup context must remain usable after caller cancellation")
@@ -1193,12 +1193,12 @@ func TestCleanupHostProcessPodUsesIndependentContextAndUIDPrecondition(t *testin
 // An already absent pod is accepted, while a UID-precondition conflict remains an error.
 func TestCleanupHostProcessPodHandlesNotFoundAndRefusesUIDConflict(t *testing.T) {
 	notFound := apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "hostprocess-pod")
-	require.NoError(t, cleanupHostProcessPod("hostprocess-pod", "created-uid",
+	require.NoError(t, CleanupHostProcessPod("hostprocess-pod", "created-uid",
 		func(context.Context, string, metav1.DeleteOptions) error { return notFound }))
 
 	uidConflict := apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "hostprocess-pod",
 		errors.New("UID precondition failed"))
-	err := cleanupHostProcessPod("hostprocess-pod", "created-uid",
+	err := CleanupHostProcessPod("hostprocess-pod", "created-uid",
 		func(context.Context, string, metav1.DeleteOptions) error { return uidConflict })
 	require.ErrorIs(t, err, uidConflict)
 }
@@ -1207,7 +1207,7 @@ func TestCleanupHostProcessPodHandlesNotFoundAndRefusesUIDConflict(t *testing.T)
 // A same-name replacement produces a UID error without invoking the log callback.
 func TestGetHostProcessLogsForUIDRejectsReplacement(t *testing.T) {
 	logCalls := 0
-	_, err := getHostProcessLogsForUID(context.Background(), "hostprocess-pod", "created-uid",
+	_, err := GetHostProcessLogsForUID(context.Background(), "hostprocess-pod", "created-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			return testHostProcessPod("replacement-uid", corev1.PodSucceeded, time.Now()), nil
 		}, func(context.Context) ([]byte, error) {
@@ -1224,7 +1224,7 @@ func TestGetHostProcessLogsForUIDRejectsReplacement(t *testing.T) {
 // The pod identity callback runs before the log callback, and successful original-pod output is preserved.
 func TestGetHostProcessLogsForUIDChecksIdentityBeforeLogs(t *testing.T) {
 	sequence := make([]string, 0, 2)
-	output, err := getHostProcessLogsForUID(context.Background(), "hostprocess-pod", "created-uid",
+	output, err := GetHostProcessLogsForUID(context.Background(), "hostprocess-pod", "created-uid",
 		func(context.Context) (*corev1.Pod, error) {
 			sequence = append(sequence, "get")
 			return testHostProcessPod("created-uid", corev1.PodSucceeded, time.Now()), nil
@@ -1243,8 +1243,8 @@ func TestGetHostProcessLogsForUIDChecksIdentityBeforeLogs(t *testing.T) {
 func TestRetrieveHostProcessLogsRejectsReplacementBeforeSecondLogRequest(t *testing.T) {
 	getCalls := 0
 	logCalls := 0
-	_, err := retrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
-		return getHostProcessLogsForUID(ctx, "hostprocess-pod", "created-uid",
+	_, err := RetrieveHostProcessLogs(context.Background(), func(ctx context.Context) ([]byte, error) {
+		return GetHostProcessLogsForUID(ctx, "hostprocess-pod", "created-uid",
 			func(context.Context) (*corev1.Pod, error) {
 				getCalls++
 				if getCalls == 1 {
@@ -1265,7 +1265,7 @@ func TestRetrieveHostProcessLogsRejectsReplacementBeforeSecondLogRequest(t *test
 
 func TestNewHostProcessCommandPodPreservesEncodedCommand(t *testing.T) {
 	command := []string{"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", "test-encoded-command"}
-	pod := newHostProcessCommandPod("hostprocess-pod", "windows-node", "test-image", command)
+	pod := NewHostProcessCommandPod("hostprocess-pod", "windows-node", "test-image", command)
 	require.Len(t, pod.Spec.Containers, 1)
 	assert.Equal(t, command, pod.Spec.Containers[0].Command)
 	assert.Equal(t, "test-image", pod.Spec.Containers[0].Image)

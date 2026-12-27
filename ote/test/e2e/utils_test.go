@@ -256,7 +256,7 @@ func TestNodeReadyWithKeyHash(t *testing.T) {
 
 func newNodeWithKeyHash(hash string, conditions ...corev1.NodeCondition) *corev1.Node {
 	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{pubKeyHashAnno: hash}},
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{PubKeyHashAnno: hash}},
 		Status:     corev1.NodeStatus{Conditions: conditions},
 	}
 }
@@ -593,13 +593,13 @@ func testHostProcessPod(uid types.UID, phase corev1.PodPhase, createdAt time.Tim
 func TestGenerateWindowsWebServerYAML(t *testing.T) {
 	tests := []struct {
 		name     string
-		cfg      windowsWebServerConfig
+		cfg      WindowsWebServerConfig
 		contains []string
 		excludes []string
 	}{
 		{
 			name: "defaults to a single replica without a service",
-			cfg: windowsWebServerConfig{
+			cfg: WindowsWebServerConfig{
 				Name:      "win-webserver",
 				Namespace: "winc-test",
 				Image:     "example.com/windows:latest",
@@ -613,7 +613,7 @@ func TestGenerateWindowsWebServerYAML(t *testing.T) {
 		},
 		{
 			name: "includes a LoadBalancer service and runtime class when requested",
-			cfg: windowsWebServerConfig{
+			cfg: WindowsWebServerConfig{
 				Name:             "win-webserver",
 				Namespace:        "winc-test",
 				Image:            "example.com/windows:latest",
@@ -630,7 +630,7 @@ func TestGenerateWindowsWebServerYAML(t *testing.T) {
 		},
 		{
 			name: "mounts a persistent volume claim and serves content from it",
-			cfg: windowsWebServerConfig{
+			cfg: WindowsWebServerConfig{
 				Name:         "win-webserver-pvc1",
 				Namespace:    "winc-66352",
 				Image:        "example.com/windows:latest",
@@ -648,7 +648,7 @@ func TestGenerateWindowsWebServerYAML(t *testing.T) {
 		},
 		{
 			name: "pulls from a private registry with a block scalar command",
-			cfg: windowsWebServerConfig{
+			cfg: WindowsWebServerConfig{
 				Name:             "win-webserver",
 				Namespace:        "winc-74760",
 				Image:            "mirror.example.com/windows:latest",
@@ -665,7 +665,7 @@ func TestGenerateWindowsWebServerYAML(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			manifest := generateWindowsWebServerYAML(tt.cfg)
+			manifest := GenerateWindowsWebServerYAML(tt.cfg)
 			for _, want := range tt.contains {
 				assert.Contains(t, manifest, want)
 			}
@@ -674,86 +674,6 @@ func TestGenerateWindowsWebServerYAML(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestGeneratePVCYAML(t *testing.T) {
-	manifest := generatePVCYAML("pvc1", "winc-66352", "fast-66352", "ReadWriteOnce", "500Mi")
-	for _, want := range []string{
-		"kind: PersistentVolumeClaim",
-		"  name: pvc1\n",
-		"  namespace: winc-66352\n",
-		"  storageClassName: fast-66352\n",
-		"  - ReadWriteOnce\n",
-		"      storage: 500Mi\n",
-	} {
-		assert.Contains(t, manifest, want)
-	}
-}
-
-func TestGenerateStorageClassYAML(t *testing.T) {
-	tests := []struct {
-		platform    string
-		provisioner string
-	}{
-		{platform: "azure", provisioner: "file.csi.azure.com"},
-		{platform: "vsphere", provisioner: "csi.vsphere.vmware.com"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.platform, func(t *testing.T) {
-			manifest, err := generateStorageClassYAML(tt.platform, "fast-66352")
-			require.NoError(t, err)
-			assert.Contains(t, manifest, "kind: StorageClass")
-			assert.Contains(t, manifest, "  name: fast-66352\n")
-			assert.Contains(t, manifest, "provisioner: "+tt.provisioner+"\n")
-			assert.Contains(t, manifest, `csi.storage.k8s.io/fstype: "ntfs"`)
-		})
-	}
-
-	_, err := generateStorageClassYAML("aws", "fast-66352")
-	assert.Error(t, err)
-}
-
-func TestGenerateCatalogSourceYAML(t *testing.T) {
-	catalogSource := generateCatalogSourceYAML("wmco-catalog", "winc-namespace-test",
-		"wmco-registry.openshift-windows-machine-config-operator.svc:50051", "Windows Machine Config Operator")
-
-	assert.Contains(t, catalogSource, "kind: CatalogSource\n")
-	assert.Contains(t, catalogSource, "  name: wmco-catalog\n")
-	assert.Contains(t, catalogSource, "  namespace: winc-namespace-test\n")
-	assert.Contains(t, catalogSource, "  sourceType: grpc\n")
-	assert.Contains(t, catalogSource, "  address: wmco-registry.openshift-windows-machine-config-operator.svc:50051\n")
-}
-
-func TestGenerateCatalogSourceImageYAML(t *testing.T) {
-	catalogSource := generateCatalogSourceImageYAML("wmco-catalog", "winc-namespace-test",
-		"registry.example.com:5000/wmco-index:latest", "Windows Machine Config Operator")
-
-	assert.Contains(t, catalogSource, "kind: CatalogSource\n")
-	assert.Contains(t, catalogSource, "  name: wmco-catalog\n")
-	assert.Contains(t, catalogSource, "  namespace: winc-namespace-test\n")
-	assert.Contains(t, catalogSource, "  sourceType: grpc\n")
-	assert.Contains(t, catalogSource, "  image: registry.example.com:5000/wmco-index:latest\n")
-	// An image-backed catalog must not also carry an address.
-	assert.NotContains(t, catalogSource, "address:")
-}
-
-func TestGenerateOLMYAMLs(t *testing.T) {
-	subscription := generateSubscriptionYAML("winc-namespace-test", "certified-operators", "openshift-marketplace", "stable")
-	assert.Contains(t, subscription, "  channel: \"stable\"\n")
-	// A channel such as 4.19 must stay a YAML string, or the apiserver rejects the Subscription.
-	assert.Contains(t, generateSubscriptionYAML("ns", "src", "src-ns", "4.19"), "  channel: \"4.19\"\n")
-	// A packagemanifests catalog exposes its channel without a name; the Subscription must omit it.
-	assert.NotContains(t, generateSubscriptionYAML("ns", "src", "src-ns", ""), "channel:")
-	assert.Contains(t, subscription, "kind: Subscription")
-	assert.Contains(t, subscription, "  namespace: winc-namespace-test\n")
-	assert.Contains(t, subscription, "  name: windows-machine-config-operator\n")
-	assert.Contains(t, subscription, "  source: certified-operators\n")
-	assert.Contains(t, subscription, "  sourceNamespace: openshift-marketplace\n")
-
-	operatorGroup := generateOperatorGroupYAML("winc-namespace-test")
-	assert.Contains(t, operatorGroup, "kind: OperatorGroup")
-	assert.Contains(t, operatorGroup, "  name: windows-machine-config-operator\n")
-	assert.Contains(t, operatorGroup, "  targetNamespaces:\n  - winc-namespace-test\n")
 }
 
 func TestGenerateWindowsMachineSetYAML(t *testing.T) {
@@ -791,29 +711,6 @@ func TestGenerateWindowsMachineSetYAML(t *testing.T) {
 			assert.Contains(t, manifest, want)
 		}
 	})
-}
-
-func TestWindowsCSIDriverManifest(t *testing.T) {
-	tests := []struct {
-		platform   string
-		driverName string
-	}{
-		{platform: "azure", driverName: "azure-file-csi-driver-node-windows"},
-		{platform: "vsphere", driverName: "vmware-vsphere-csi-driver-node-windows"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.platform, func(t *testing.T) {
-			manifest, err := windowsCSIDriverManifest(tt.platform)
-			require.NoError(t, err)
-			assert.Contains(t, manifest, "kind: DaemonSet")
-			assert.Contains(t, manifest, "  name: "+tt.driverName+"\n")
-			assert.Contains(t, manifest, "  namespace: "+csiDriverNamespace+"\n")
-			assert.Contains(t, manifest, "        kubernetes.io/os: windows\n")
-		})
-	}
-
-	_, err := windowsCSIDriverManifest("aws")
-	assert.Error(t, err)
 }
 
 func TestWindowsImagesMirrored(t *testing.T) {

@@ -1,4 +1,4 @@
-package winc
+package storage
 
 import (
 	"fmt"
@@ -9,6 +9,8 @@ import (
 	compat_otp "github.com/openshift/origin/test/extended/util/compat_otp"
 	"k8s.io/apimachinery/pkg/util/wait"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 // csiDriverNamespace is the namespace the cluster CSI operator installs node drivers into.
@@ -84,12 +86,12 @@ func installWindowsCSIDriver(oc *exutil.CLI, platform string) error {
 	if err != nil {
 		return err
 	}
-	if err := createResourceFromString(oc, csiDriverNamespace, manifest); err != nil {
+	if err := winc.CreateResourceFromString(oc, csiDriverNamespace, manifest); err != nil {
 		return fmt.Errorf("failed to apply the Windows CSI driver manifest: %w", err)
 	}
 
 	// The DaemonSet selects Windows nodes only, so it must become ready on each of them.
-	expectedReplicas := len(getWindowsHostNames(oc))
+	expectedReplicas := len(winc.GetWindowsHostNames(oc))
 	const timeout = 5 * time.Minute
 	pollErr := wait.Poll(10*time.Second, timeout, func() (bool, error) {
 		out, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
@@ -112,7 +114,7 @@ func uninstallWindowsCSIDriver(oc *exutil.CLI, platform string) error {
 	if err != nil {
 		return err
 	}
-	if err := deleteResourceAndWait(oc, "daemonset", driverName, csiDriverNamespace); err != nil {
+	if err := winc.DeleteResourceAndWait(oc, "daemonset", driverName, csiDriverNamespace); err != nil {
 		return fmt.Errorf("failed to delete the Windows CSI driver DaemonSet %s: %w", driverName, err)
 	}
 	return nil
@@ -124,7 +126,7 @@ func waitForWebContent(oc *exutil.CLI, namespace, podName, url, expected, desc s
 	// ClusterIP through kube-proxy while the node may still be settling after reconfiguration.
 	return wait.Poll(15*time.Second, 6*time.Minute, func() (bool, error) {
 		out, err := oc.AsAdmin().WithoutNamespace().Run("exec").Args(
-			"-n", namespace, podName, "--", "pwsh.exe", "-Command", buildInvokeWebRequestCommand(url)).Output()
+			"-n", namespace, podName, "--", "pwsh.exe", "-Command", winc.BuildInvokeWebRequestCommand(url)).Output()
 		if err != nil || !strings.Contains(out, expected) {
 			e2e.Logf("%s, retrying...", desc)
 			return false, nil

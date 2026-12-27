@@ -1,9 +1,8 @@
-package winc
+package proxy
 
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -12,16 +11,13 @@ import (
 	compat_otp "github.com/openshift/origin/test/extended/util/compat_otp"
 	"k8s.io/apimachinery/pkg/util/wait"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
-)
 
-// proxyCredentialsRegexp matches userinfo in an HTTP or HTTPS proxy URL. The
-// username and password cannot contain URL delimiters or whitespace, while the
-// password may contain '@'.
-var proxyCredentialsRegexp = regexp.MustCompile(`(https?://)([^:/?#\s@]+):([^/?#\s]+)@`)
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
+)
 
 // isProxy reports whether the cluster has a proxy configuration that WMCO tests should exercise.
 func isProxy(oc *exutil.CLI) bool {
-	if iaasPlatform == "nutanix" {
+	if winc.IaasPlatform == "nutanix" {
 		return false
 	}
 	spec := getProxySpec(oc)
@@ -88,55 +84,6 @@ func getEnvVarProxyMap(oc *exutil.CLI, replacement ...map[string]string) map[str
 	return clusterEnvVars
 }
 
-// compileEnvVars normalizes PowerShell output into a single comparable value.
-func compileEnvVars(pwshOutput string) string {
-	var valueLines []string
-	var value string
-	lines := strings.Split(pwshOutput, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) == 2 {
-			valueLine := strings.TrimSpace(strings.TrimPrefix(parts[1], "Value:"))
-			valueLines = []string{valueLine}
-		} else if line != "" {
-			valueLines = append(valueLines, line)
-		}
-		if len(valueLines) > 0 {
-			value = strings.Join(valueLines, "")
-		}
-	}
-	return value
-}
-
-// compareMaps compares proxy values while redacting credentials in mismatch logs.
-func compareMaps(map1, map2 map[string]interface{}) bool {
-	if len(map1) != len(map2) {
-		return false
-	}
-	for key := range map1 {
-		expectedRaw := fmt.Sprint(map1[key])
-		actualRaw := fmt.Sprint(map2[key])
-		val1 := compileEnvVars(expectedRaw)
-		val2 := compileEnvVars(actualRaw)
-		value := strings.ReplaceAll(val2, ";", ",")
-		if val1 != value {
-			e2e.Logf("Proxy variable %s values differ: expected=%s actual=%s",
-				key, redactProxyURL(expectedRaw), redactProxyURL(actualRaw))
-			return false
-		}
-	}
-	return true
-}
-
-// redactProxyURL redacts credentials from a proxy URL without changing surrounding text.
-func redactProxyURL(proxyURL string) string {
-	if proxyURL == "" {
-		return ""
-	}
-	return proxyCredentialsRegexp.ReplaceAllString(proxyURL, "${1}***:***@")
-}
-
 // checkProxyVarsOnNodes checks that proxy variables exist on every Windows node.
 func checkProxyVarsOnNodes(oc *exutil.CLI, winNodes []string, wicdProxies map[string]interface{}) {
 	for _, nodeName := range winNodes {
@@ -147,12 +94,12 @@ func checkProxyVarsOnNodes(oc *exutil.CLI, winNodes []string, wicdProxies map[st
 			}
 			e2e.Logf("Check %v proxy exists on worker %v", key, nodeName)
 			cmd := fmt.Sprintf("[System.Environment]::GetEnvironmentVariable('%v', 'Machine')", key)
-			msg, err := runHostProcessPS(oc, nodeName, windowsDebugImage, cmd)
+			msg, err := winc.RunHostProcessPS(oc, nodeName, winc.WindowsDebugImage, cmd)
 			o.Expect(err).NotTo(o.HaveOccurred())
 			trimmed := strings.TrimSpace(msg)
 			o.Expect(strings.Contains(trimmed, proxyStr)).To(o.BeTrue(),
 				"proxy %v not found on %v: expected=%s actual=%s",
-				key, nodeName, redactProxyURL(proxyStr), redactProxyURL(trimmed))
+				key, nodeName, winc.RedactProxyURL(proxyStr), winc.RedactProxyURL(trimmed))
 		}
 	}
 }
@@ -166,7 +113,7 @@ func waitForProxyOnNodes(oc *exutil.CLI, winNodes []string, wicdProxies map[stri
 				for _, key := range keys {
 					proxyStr := proxyValue(wicdProxies, key)
 					cmd := fmt.Sprintf("[System.Environment]::GetEnvironmentVariable('%v', 'Machine')", key)
-					msg, err := runHostProcessPSWithContext(ctx, oc, nodeName, windowsDebugImage, cmd)
+					msg, err := winc.RunHostProcessPSWithContext(ctx, oc, nodeName, winc.WindowsDebugImage, cmd)
 					if err != nil {
 						e2e.Logf("Waiting for %v on %v: error: %v", key, nodeName, err)
 						return false, nil
@@ -175,14 +122,14 @@ func waitForProxyOnNodes(oc *exutil.CLI, winNodes []string, wicdProxies map[stri
 					if proxyStr == "" {
 						if trimmed != "" {
 							e2e.Logf("Waiting for proxy variable %s to clear on node %s: actual=%s",
-								key, nodeName, redactProxyURL(trimmed))
+								key, nodeName, winc.RedactProxyURL(trimmed))
 							return false, nil
 						}
 						continue
 					}
 					if !strings.Contains(trimmed, proxyStr) {
 						e2e.Logf("Waiting for proxy variable %s on node %s: expected=%s actual=%s",
-							key, nodeName, redactProxyURL(proxyStr), redactProxyURL(trimmed))
+							key, nodeName, winc.RedactProxyURL(proxyStr), winc.RedactProxyURL(trimmed))
 						return false, nil
 					}
 				}
@@ -221,7 +168,7 @@ func proxyValue(clusterEnvVars map[string]interface{}, key string) string {
 // restoreProxyEnvironment restores the original cluster proxy configuration after a test mutates it.
 func restoreProxyEnvironment(oc *exutil.CLI, clusterEnvVars map[string]interface{}, trustedCAName string) {
 	e2e.Logf("Starting proxy environment restore")
-	wmcoStartTime := getWMCORestartState(oc)
+	wmcoStartTime := winc.GetWMCORestartState(oc)
 	httpProxy := proxyValue(clusterEnvVars, "HTTP_PROXY")
 	httpsProxy := proxyValue(clusterEnvVars, "HTTPS_PROXY")
 	noProxy := proxyValue(clusterEnvVars, "NO_PROXY")
@@ -229,7 +176,7 @@ func restoreProxyEnvironment(oc *exutil.CLI, clusterEnvVars map[string]interface
 
 	pollErr := wait.PollUntilContextTimeout(context.Background(), 10*time.Second, 2*time.Minute, true,
 		func(context.Context) (bool, error) {
-			applyErr := createResourceFromString(oc, "", generateClusterProxy(httpProxy, httpsProxy, noProxy, trustedCAName))
+			applyErr := winc.CreateResourceFromString(oc, "", generateClusterProxy(httpProxy, httpsProxy, noProxy, trustedCAName))
 			if applyErr != nil {
 				e2e.Logf("retrying proxy restore: %v", applyErr)
 				return false, nil
@@ -258,7 +205,7 @@ func restoreProxyEnvironment(oc *exutil.CLI, clusterEnvVars map[string]interface
 		o.Expect(err).NotTo(o.HaveOccurred(), "failed to remove empty proxy fields")
 	}
 
-	restarted, restartErr := checkWMCORestarted(oc, wmcoStartTime)
+	restarted, restartErr := winc.CheckWMCORestarted(oc, wmcoStartTime)
 	if restartErr != nil {
 		e2e.Logf("Warning: error checking WMCO restart: %v", restartErr)
 	}
@@ -267,10 +214,10 @@ func restoreProxyEnvironment(oc *exutil.CLI, clusterEnvVars map[string]interface
 	} else {
 		e2e.Logf("WMCO did not restart after proxy restore")
 	}
-	winNodes := getWindowsInternalIPs(oc)
-	waitWindowsNodesReady(oc, len(winNodes), 15*time.Minute)
+	winNodes := winc.GetWindowsInternalIPs(oc)
+	winc.WaitWindowsNodesReady(oc, len(winNodes), 15*time.Minute)
 	expectedProxies := getProxySpec(oc)
-	winNodeNames := getWindowsNodeNames(oc)
+	winNodeNames := winc.GetWindowsNodeNames(oc)
 	waitForProxyOnNodes(oc, winNodeNames, expectedProxies)
 	e2e.Logf("Proxy environment restored successfully")
 }

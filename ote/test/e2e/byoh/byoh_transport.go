@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"bytes"
@@ -18,6 +18,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 const lifecycleConfiguredCommand = `$ProgressPreference='SilentlyContinue';
@@ -32,7 +34,7 @@ type hostProcessOutputWait struct {
 	lastError error
 }
 
-func waitForHostProcessOutput(ctx context.Context, getLogs hostProcessLogGetter, markers ...string) (hostProcessOutputWait, error) {
+func waitForHostProcessOutput(ctx context.Context, getLogs winc.HostProcessLogGetter, markers ...string) (hostProcessOutputWait, error) {
 	result := hostProcessOutputWait{}
 	err := wait.PollUntilContextTimeout(ctx, time.Second, 90*time.Second, true, func(ctx context.Context) (bool, error) {
 		result.attempts++
@@ -42,7 +44,7 @@ func waitForHostProcessOutput(ctx context.Context, getLogs hostProcessLogGetter,
 			if ctx.Err() != nil {
 				return false, ctx.Err()
 			}
-			if isTransientHostProcessAPIError(err) {
+			if winc.IsTransientHostProcessAPIError(err) {
 				return false, nil
 			}
 			return false, err
@@ -62,7 +64,7 @@ func waitForHostProcessOutput(ctx context.Context, getLogs hostProcessLogGetter,
 		}
 		lastError := "none"
 		if result.lastError != nil {
-			lastError = safeKubernetesAPIError(result.lastError)
+			lastError = winc.SafeKubernetesAPIError(result.lastError)
 		}
 		return result, fmt.Errorf(
 			"HostProcess output incomplete after timeout: markers=[%s] attempts=%d bytes=%d lastError=%s: %w",
@@ -100,15 +102,15 @@ func hostProcessControlPodMatches(current, wanted *corev1.Pod) bool {
 
 func reconcileAmbiguousHostProcessPod(ctx context.Context, pods corev1client.PodInterface, pod *corev1.Pod) (*corev1.Pod, error) {
 	var found *corev1.Pod
-	err := wait.PollUntilContextTimeout(ctx, time.Second, hostProcessPodGetTimeout, true, func(ctx context.Context) (bool, error) {
-		requestCtx, cancel := context.WithTimeout(ctx, hostProcessPodGetTimeout)
+	err := wait.PollUntilContextTimeout(ctx, time.Second, winc.HostProcessPodGetTimeout, true, func(ctx context.Context) (bool, error) {
+		requestCtx, cancel := context.WithTimeout(ctx, winc.HostProcessPodGetTimeout)
 		current, err := pods.Get(requestCtx, pod.Name, metav1.GetOptions{})
 		cancel()
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		if err != nil {
-			if apierrors.IsNotFound(err) || isTransientHostProcessAPIError(err) {
+			if apierrors.IsNotFound(err) || winc.IsTransientHostProcessAPIError(err) {
 				return false, nil
 			}
 			return false, err
@@ -128,11 +130,11 @@ func reconcileAmbiguousHostProcessPod(ctx context.Context, pods corev1client.Pod
 func runHostProcessControl(ctx context.Context, pods corev1client.PodInterface, nodeName string, command []string, timeout time.Duration, markers ...string) (retErr error) {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	pod := newHostProcessCommandPod("byoh-control-"+string(uuid.NewUUID()), nodeName, windowsDebugImage, command)
+	pod := winc.NewHostProcessCommandPod("byoh-control-"+string(uuid.NewUUID()), nodeName, winc.WindowsDebugImage, command)
 	pod.Spec.NodeName, pod.Spec.NodeSelector = nodeName, nil
 	noToken := false
 	pod.Spec.AutomountServiceAccountToken = &noToken
-	created, err := createHostProcessPod(probeCtx, pod, func(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
+	created, err := winc.CreateHostProcessPod(probeCtx, pod, func(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 		return pods.Create(ctx, pod, metav1.CreateOptions{})
 	})
 	if err != nil && (created == nil || created.UID == "") {
@@ -146,7 +148,7 @@ func runHostProcessControl(ctx context.Context, pods corev1client.PodInterface, 
 	}
 	if created != nil && created.UID != "" {
 		defer func() {
-			if err := cleanupHostProcessPod(pod.Name, created.UID, pods.Delete); err != nil {
+			if err := winc.CleanupHostProcessPod(pod.Name, created.UID, pods.Delete); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("HostProcess control cleanup failed: %w", err))
 			}
 		}()
@@ -159,30 +161,30 @@ func runHostProcessControl(ctx context.Context, pods corev1client.PodInterface, 
 		if err != nil {
 			return nil, err
 		}
-		if current.UID != created.UID || current.Spec.NodeName != nodeName || !current.Spec.HostNetwork || len(current.Spec.Containers) != 1 || current.Spec.Containers[0].Image != windowsDebugImage || !reflect.DeepEqual(current.Spec.Containers[0].Command, command) {
+		if current.UID != created.UID || current.Spec.NodeName != nodeName || !current.Spec.HostNetwork || len(current.Spec.Containers) != 1 || current.Spec.Containers[0].Image != winc.WindowsDebugImage || !reflect.DeepEqual(current.Spec.Containers[0].Command, command) {
 			return nil, fmt.Errorf("HostProcess control admitted specification changed")
 		}
 		return current, nil
 	}
-	state := &hostProcessPodState{}
-	phase, err := waitForHostProcessPodCompletion(probeCtx, pod.Name, created.UID, get, state, nil, nil, defaultHostProcessCompletionConfig())
+	state := &winc.HostProcessPodState{}
+	phase, err := winc.WaitForHostProcessPodCompletion(probeCtx, pod.Name, created.UID, get, state, nil, nil, winc.DefaultHostProcessCompletionConfig())
 	if err != nil {
-		return fmt.Errorf("HostProcess control completion failed: pod=%s: %w", state.summary(time.Now(), created.UID), err)
+		return fmt.Errorf("HostProcess control completion failed: pod=%s: %w", state.Summary(time.Now(), created.UID), err)
 	}
 	if phase != corev1.PodSucceeded {
 		current, getErr := get(probeCtx)
 		if getErr != nil {
 			return fmt.Errorf("HostProcess control failed with phase=%s; snapshot unavailable: %w", phase, getErr)
 		}
-		snapshot := newHostProcessPodSnapshot(current, time.Now())
-		return fmt.Errorf("HostProcess control failed with phase=%s: pod={%s}", phase, formatHostProcessPodSnapshotFields(snapshot))
+		snapshot := winc.NewHostProcessPodSnapshot(current, time.Now())
+		return fmt.Errorf("HostProcess control failed with phase=%s: pod={%s}", phase, winc.FormatHostProcessPodSnapshotFields(snapshot))
 	}
 	getLogs := func(ctx context.Context) ([]byte, error) {
-		return getHostProcessLogsForUID(ctx, pod.Name, created.UID, get, func(ctx context.Context) ([]byte, error) {
+		return winc.GetHostProcessLogsForUID(ctx, pod.Name, created.UID, get, func(ctx context.Context) ([]byte, error) {
 			return pods.GetLogs(pod.Name, &corev1.PodLogOptions{}).DoRaw(ctx)
 		})
 	}
-	output, err := retrieveHostProcessLogs(probeCtx, getLogs, defaultHostProcessLogRetryConfig())
+	output, err := winc.RetrieveHostProcessLogs(probeCtx, getLogs, winc.DefaultHostProcessLogRetryConfig())
 	if err != nil {
 		return fmt.Errorf("HostProcess control log retrieval failed: %w", err)
 	}
@@ -200,12 +202,12 @@ func runHostProcessControl(ctx context.Context, pods corev1client.PodInterface, 
 			if getErr != nil {
 				return fmt.Errorf("HostProcess control failed; snapshot unavailable: %w", errors.Join(waitErr, getErr))
 			}
-			snapshot := newHostProcessPodSnapshot(current, time.Now())
+			snapshot := winc.NewHostProcessPodSnapshot(current, time.Now())
 			return fmt.Errorf(
 				"HostProcess control failed: commandSHA256=%s commandBytes=%d pod={%s}: %w",
 				hostProcessCommandFingerprint(command),
 				len(strings.Join(command, "\x00")),
-				formatHostProcessPodSnapshotFields(snapshot), waitErr)
+				winc.FormatHostProcessPodSnapshotFields(snapshot), waitErr)
 		}
 		output = waitResult.output
 	}
@@ -222,7 +224,7 @@ func (f *suppliedBYOHLifecycle) checkHostProcess(ctx context.Context, command st
 	marker := "BYOH_OK"
 	encoded := []string{"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePowerShellScript(command)}
 	timeout := 2 * time.Minute
-	if err := runHostProcessControl(ctx, f.core.Pods(wmcoNamespace), f.node.Name, encoded, timeout, marker); err != nil {
+	if err := runHostProcessControl(ctx, f.core.Pods(winc.WMCONamespace), f.node.Name, encoded, timeout, marker); err != nil {
 		return "", err
 	}
 	return marker, nil

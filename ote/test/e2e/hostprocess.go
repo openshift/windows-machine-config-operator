@@ -30,7 +30,7 @@ const (
 	hostProcessLogRetryDelay        = time.Second
 	hostProcessCompletionTimeout    = 10 * time.Minute
 	hostProcessPollInterval         = time.Second
-	hostProcessPodGetTimeout        = 10 * time.Second
+	HostProcessPodGetTimeout        = 10 * time.Second
 	hostProcessMaxReadErrors        = 5
 	hostProcessDiagnosticTimeout    = 5 * time.Second
 	hostProcessDiagnosticMaxEvents  = 8
@@ -39,7 +39,7 @@ const (
 	hostProcessMutationTimeout      = 30 * time.Second
 )
 
-type hostProcessLogGetter func(context.Context) ([]byte, error)
+type HostProcessLogGetter func(context.Context) ([]byte, error)
 
 type hostProcessLogRetryConfig struct {
 	maxAttempts       int
@@ -48,9 +48,9 @@ type hostProcessLogRetryConfig struct {
 	retryDelay        time.Duration
 }
 
-// defaultHostProcessLogRetryConfig returns the production log-read retry policy.
+// DefaultHostProcessLogRetryConfig returns the production log-read retry policy.
 // It selects five attempts, a 90-second retry budget, ten-second requests, and a one-second retry delay.
-func defaultHostProcessLogRetryConfig() hostProcessLogRetryConfig {
+func DefaultHostProcessLogRetryConfig() hostProcessLogRetryConfig {
 	return hostProcessLogRetryConfig{
 		maxAttempts:       hostProcessLogMaxAttempts,
 		overallTimeout:    hostProcessLogOverallTimeout,
@@ -59,9 +59,9 @@ func defaultHostProcessLogRetryConfig() hostProcessLogRetryConfig {
 	}
 }
 
-// isTransientHostProcessAPIError identifies failures eligible for bounded retries.
+// IsTransientHostProcessAPIError identifies failures eligible for bounded retries.
 // Typed terminal statuses take precedence over typed transient statuses, then transport heuristics.
-func isTransientHostProcessAPIError(err error) bool {
+func IsTransientHostProcessAPIError(err error) bool {
 	if err == nil || apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) || apierrors.IsNotFound(err) {
 		return false
 	}
@@ -111,9 +111,9 @@ func hostProcessLogDeadlineError(attempts int, deadlineErr, lastErr error) error
 		attempts, deadlineErr, lastErr)
 }
 
-// retrieveHostProcessLogs retries eligible log reads within the configured attempt and context budgets.
+// RetrieveHostProcessLogs retries eligible log reads within the configured attempt and context budgets.
 // Each read receives a request context; caller cancellation and late responses take precedence over success.
-func retrieveHostProcessLogs(ctx context.Context, getLogs hostProcessLogGetter,
+func RetrieveHostProcessLogs(ctx context.Context, getLogs HostProcessLogGetter,
 	config hostProcessLogRetryConfig) ([]byte, error) {
 	retryCtx, cancel := context.WithTimeout(ctx, config.overallTimeout)
 	defer cancel()
@@ -148,7 +148,7 @@ func retrieveHostProcessLogs(ctx context.Context, getLogs hostProcessLogGetter,
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !isTransientHostProcessAPIError(err) {
+		if !IsTransientHostProcessAPIError(err) {
 			return nil, fmt.Errorf("HostProcess log retrieval failed on attempt %d: %w", attempt, err)
 		}
 		if retryCtx.Err() != nil {
@@ -229,15 +229,15 @@ type hostProcessPodSnapshot struct {
 	containerStatusScanCapped bool
 }
 
-type hostProcessPodState struct {
+type HostProcessPodState struct {
 	last                 *hostProcessPodSnapshot
 	lastReadFailure      string
 	diagnosticsAttempted bool
 }
 
-// newHostProcessPodSnapshot copies lifecycle metadata and one matching container's status.
+// NewHostProcessPodSnapshot copies lifecycle metadata and one matching container's status.
 // Container lookup scans only a fixed prefix and records omissions; free-form messages and owners are excluded.
-func newHostProcessPodSnapshot(pod *corev1.Pod, observedAt time.Time) hostProcessPodSnapshot {
+func NewHostProcessPodSnapshot(pod *corev1.Pod, observedAt time.Time) hostProcessPodSnapshot {
 	snapshot := hostProcessPodSnapshot{
 		uid:        pod.UID,
 		phase:      pod.Status.Phase,
@@ -285,8 +285,8 @@ func newHostProcessPodSnapshot(pod *corev1.Pod, observedAt time.Time) hostProces
 
 // observe updates the last lifecycle snapshot and returns phase-change log lines.
 // First observations are logged, repeated phases are quiet, and an observation clears read-failure suppression.
-func (s *hostProcessPodState) observe(pod *corev1.Pod, observedAt time.Time) []string {
-	snapshot := newHostProcessPodSnapshot(pod, observedAt)
+func (s *HostProcessPodState) observe(pod *corev1.Pod, observedAt time.Time) []string {
+	snapshot := NewHostProcessPodSnapshot(pod, observedAt)
 	event := "phase-change"
 	changed := s.last == nil || s.last.phase != snapshot.phase
 	if s.last == nil {
@@ -302,8 +302,8 @@ func (s *hostProcessPodState) observe(pod *corev1.Pod, observedAt time.Time) []s
 
 // observeReadFailure reports a safe API failure category without changing lifecycle state.
 // Repeated failures in the same category are suppressed until the category changes or a pod is observed.
-func (s *hostProcessPodState) observeReadFailure(err error) []string {
-	failure := safeKubernetesAPIError(err)
+func (s *HostProcessPodState) observeReadFailure(err error) []string {
+	failure := SafeKubernetesAPIError(err)
 	if s.lastReadFailure == failure {
 		return nil
 	}
@@ -313,7 +313,7 @@ func (s *hostProcessPodState) observeReadFailure(err error) []string {
 
 // requestDiagnostics claims the single diagnostics attempt for this pod-state tracker.
 // The first call marks the attempt and returns true; every later call returns false.
-func (s *hostProcessPodState) requestDiagnostics() bool {
+func (s *HostProcessPodState) requestDiagnostics() bool {
 	if s.diagnosticsAttempted {
 		return false
 	}
@@ -321,27 +321,27 @@ func (s *hostProcessPodState) requestDiagnostics() bool {
 	return true
 }
 
-// summary describes the last observed pod or a never-observed creation UID.
-// The bounded summary labels the cause unknown rather than inferring who deleted the pod.
-func (s *hostProcessPodState) summary(observedAt time.Time, expectedUID types.UID) string {
+// Summary describes the last observed pod or a never-observed creation UID.
+// The bounded Summary labels the cause unknown rather than inferring who deleted the pod.
+func (s *HostProcessPodState) Summary(observedAt time.Time, expectedUID types.UID) string {
 	if s.last == nil {
 		return boundHostProcessSnapshotOutput(fmt.Sprintf("state=never-observed observedAt=%s cause=unknown uid=%s",
 			formatDiagnosticTime(observedAt), safeKubernetesDiagnosticField(string(expectedUID))))
 	}
 	return boundHostProcessSnapshotOutput(fmt.Sprintf("state=last-observed cause=unknown last={%s}",
-		formatHostProcessPodSnapshotFields(*s.last)))
+		FormatHostProcessPodSnapshotFields(*s.last)))
 }
 
 // formatHostProcessPodSnapshot formats a named lifecycle event with sanitized snapshot fields.
 // The final line is byte-limited and carries a truncation marker when shortened.
 func formatHostProcessPodSnapshot(event string, snapshot hostProcessPodSnapshot) string {
 	return boundHostProcessSnapshotOutput(fmt.Sprintf("event=%s %s", safeKubernetesDiagnosticField(event),
-		formatHostProcessPodSnapshotFields(snapshot)))
+		FormatHostProcessPodSnapshotFields(snapshot)))
 }
 
-// formatHostProcessPodSnapshotFields formats lifecycle timing, deletion, and selected container evidence.
+// FormatHostProcessPodSnapshotFields formats lifecycle timing, deletion, and selected container evidence.
 // Field values are sanitized, and the byte-limited result reports missing or omitted container statuses.
-func formatHostProcessPodSnapshotFields(snapshot hostProcessPodSnapshot) string {
+func FormatHostProcessPodSnapshotFields(snapshot hostProcessPodSnapshot) string {
 	deletionTimestamp := "none"
 	if snapshot.deletionTimestamp != nil {
 		deletionTimestamp = formatDiagnosticTime(*snapshot.deletionTimestamp)
@@ -411,9 +411,9 @@ func safeKubernetesDiagnosticField(value string) string {
 	return value
 }
 
-// safeKubernetesAPIError maps API and context errors to fixed diagnostic categories.
+// SafeKubernetesAPIError maps API and context errors to fixed diagnostic categories.
 // It never returns the error's free-form message and uses api-error for other failures.
-func safeKubernetesAPIError(err error) string {
+func SafeKubernetesAPIError(err error) string {
 	switch {
 	case err == nil:
 		return "none"
@@ -454,7 +454,7 @@ func collectHostProcessEventDiagnostics(ctx context.Context, namespace string, u
 	}
 	if err != nil {
 		return []string{fmt.Sprintf("event-diagnostics unavailable: category=%s; cause remains unknown",
-			safeKubernetesAPIError(err))}
+			SafeKubernetesAPIError(err))}
 	}
 	if events == nil {
 		return []string{"event-diagnostics unavailable: category=api-error; cause remains unknown"}
@@ -519,21 +519,21 @@ type hostProcessCompletionConfig struct {
 	maxConsecutiveReadErrors int
 }
 
-// defaultHostProcessCompletionConfig returns the production completion-polling policy.
+// DefaultHostProcessCompletionConfig returns the production completion-polling policy.
 // It sets a ten-minute poll budget, one-second interval, ten-second read timeout, and five-error limit.
-func defaultHostProcessCompletionConfig() hostProcessCompletionConfig {
+func DefaultHostProcessCompletionConfig() hostProcessCompletionConfig {
 	return hostProcessCompletionConfig{
 		overallTimeout:           hostProcessCompletionTimeout,
 		pollInterval:             hostProcessPollInterval,
-		perRequestTimeout:        hostProcessPodGetTimeout,
+		perRequestTimeout:        HostProcessPodGetTimeout,
 		maxConsecutiveReadErrors: hostProcessMaxReadErrors,
 	}
 }
 
-// waitForHostProcessPodCompletion polls one creation UID and rejects replacements or terminal API failures.
+// WaitForHostProcessPodCompletion polls one creation UID and rejects replacements or terminal API failures.
 // It passes bounded contexts to reads, limits consecutive errors, and attempts diagnostics at most once.
-func waitForHostProcessPodCompletion(ctx context.Context, podName string, expectedUID types.UID, getPod hostProcessPodGetter,
-	state *hostProcessPodState, logLines func([]string), collectDiagnostics func(context.Context, types.UID),
+func WaitForHostProcessPodCompletion(ctx context.Context, podName string, expectedUID types.UID, getPod hostProcessPodGetter,
+	state *HostProcessPodState, logLines func([]string), collectDiagnostics func(context.Context, types.UID),
 	config hostProcessCompletionConfig) (corev1.PodPhase, error) {
 	if expectedUID == "" {
 		return corev1.PodUnknown, fmt.Errorf("HostProcess pod %s has no creation UID", podName)
@@ -577,7 +577,7 @@ func waitForHostProcessPodCompletion(ctx context.Context, podName string, expect
 							podName, expectedUID, err)
 					}
 					logLines([]string{boundHostProcessSnapshotOutput(fmt.Sprintf("event=not-found state=disappeared observedAt=%s cause=unknown last={%s}",
-						formatDiagnosticTime(observedAt), formatHostProcessPodSnapshotFields(*state.last)))})
+						formatDiagnosticTime(observedAt), FormatHostProcessPodSnapshotFields(*state.last)))})
 					diagnose()
 					return false, fmt.Errorf("HostProcess pod %s with uid %s disappeared: %w",
 						podName, expectedUID, err)
@@ -585,7 +585,7 @@ func waitForHostProcessPodCompletion(ctx context.Context, podName string, expect
 				if pollCtx.Err() != nil || ctx.Err() != nil {
 					return false, err
 				}
-				if !isTransientHostProcessAPIError(err) {
+				if !IsTransientHostProcessAPIError(err) {
 					logLines(state.observeReadFailure(err))
 					diagnose()
 					return false, fmt.Errorf("HostProcess pod %s status read failed: %w", podName, err)
@@ -605,9 +605,9 @@ func waitForHostProcessPodCompletion(ctx context.Context, podName string, expect
 				return false, fmt.Errorf("HostProcess pod %s status response had no UID", podName)
 			}
 			if pod.UID != expectedUID {
-				current := newHostProcessPodSnapshot(pod, time.Now())
+				current := NewHostProcessPodSnapshot(pod, time.Now())
 				logLines([]string{boundHostProcessSnapshotOutput(fmt.Sprintf("event=replaced expectedUID=%s observed={%s}",
-					safeKubernetesDiagnosticField(string(expectedUID)), formatHostProcessPodSnapshotFields(current)))})
+					safeKubernetesDiagnosticField(string(expectedUID)), FormatHostProcessPodSnapshotFields(current)))})
 				diagnose()
 				return false, fmt.Errorf("HostProcess pod %s uid changed from %s to %s", podName, expectedUID, pod.UID)
 			}
@@ -621,7 +621,7 @@ func waitForHostProcessPodCompletion(ctx context.Context, podName string, expect
 		})
 	if pollErr != nil {
 		logLines([]string{boundHostProcessSnapshotOutput(fmt.Sprintf("event=completion-wait-failed %s",
-			state.summary(time.Now(), expectedUID)))})
+			state.Summary(time.Now(), expectedUID)))})
 		diagnose()
 		return corev1.PodUnknown, pollErr
 	}
@@ -634,10 +634,10 @@ type hostProcessPodDeleter func(context.Context, string, metav1.DeleteOptions) e
 // newHostProcessPod builds the one-shot Windows HostProcess PowerShell pod specification.
 // It preserves host networking, SYSTEM identity, node selection, and Windows toleration without adding annotations.
 func newHostProcessPod(podName, nodeName, image, psCommand string) *corev1.Pod {
-	return newHostProcessCommandPod(podName, nodeName, image, []string{"powershell.exe", "-Command", psCommand})
+	return NewHostProcessCommandPod(podName, nodeName, image, []string{"powershell.exe", "-Command", psCommand})
 }
 
-func newHostProcessCommandPod(podName, nodeName, image string, command []string) *corev1.Pod {
+func NewHostProcessCommandPod(podName, nodeName, image string, command []string) *corev1.Pod {
 	hostProcess := true
 	runAsUser := "NT AUTHORITY\\SYSTEM"
 	windowsOptions := &corev1.WindowsSecurityContextOptions{
@@ -647,7 +647,7 @@ func newHostProcessCommandPod(podName, nodeName, image string, command []string)
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
-			Namespace: wmcoNamespace,
+			Namespace: WMCONamespace,
 			Labels:    map[string]string{"run": podName},
 		},
 		Spec: corev1.PodSpec{
@@ -679,9 +679,9 @@ func newHostProcessCommandPod(podName, nodeName, image string, command []string)
 	}
 }
 
-// createHostProcessPod passes a mutation-timeout context to one pod creation attempt.
+// CreateHostProcessPod passes a mutation-timeout context to one pod creation attempt.
 // Ambiguous errors are not retried; any returned UID survives errors or cancellation for cleanup.
-func createHostProcessPod(ctx context.Context, pod *corev1.Pod, create hostProcessPodCreator) (*corev1.Pod, error) {
+func CreateHostProcessPod(ctx context.Context, pod *corev1.Pod, create hostProcessPodCreator) (*corev1.Pod, error) {
 	requestCtx, cancel := context.WithTimeout(ctx, hostProcessMutationTimeout)
 	createdPod, err := create(requestCtx, pod)
 	requestErr := requestCtx.Err()
@@ -694,7 +694,7 @@ func createHostProcessPod(ctx context.Context, pod *corev1.Pod, create hostProce
 	}
 	if err != nil {
 		// Do not retry an ambiguous Create response: the server may have accepted this exact pod.
-		return createdPod, fmt.Errorf("HostProcess pod creation failed: category=%s", safeKubernetesAPIError(err))
+		return createdPod, fmt.Errorf("HostProcess pod creation failed: category=%s", SafeKubernetesAPIError(err))
 	}
 	if createdPod == nil || createdPod.UID == "" {
 		return nil, errors.New("HostProcess pod creation response had no UID")
@@ -702,9 +702,9 @@ func createHostProcessPod(ctx context.Context, pod *corev1.Pod, create hostProce
 	return createdPod, nil
 }
 
-// cleanupHostProcessPod issues one synchronous, independently bounded delete using a fresh context.
+// CleanupHostProcessPod issues one synchronous, independently bounded delete using a fresh context.
 // Cleanup survives caller cancellation, while a UID precondition protects same-name replacements.
-func cleanupHostProcessPod(podName string, uid types.UID, deletePod hostProcessPodDeleter) error {
+func CleanupHostProcessPod(podName string, uid types.UID, deletePod hostProcessPodDeleter) error {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), hostProcessMutationTimeout)
 	defer cancel()
 	propagation := metav1.DeletePropagationBackground
@@ -718,10 +718,10 @@ func cleanupHostProcessPod(podName string, uid types.UID, deletePod hostProcessP
 	return err
 }
 
-// getHostProcessLogsForUID checks the creation UID immediately before requesting name-addressed logs.
+// GetHostProcessLogsForUID checks the creation UID immediately before requesting name-addressed logs.
 // Known replacements are rejected, but the separate pod GET and log request cannot be UID-atomic.
-func getHostProcessLogsForUID(ctx context.Context, podName string, expectedUID types.UID,
-	getPod hostProcessPodGetter, getLogs hostProcessLogGetter) ([]byte, error) {
+func GetHostProcessLogsForUID(ctx context.Context, podName string, expectedUID types.UID,
+	getPod hostProcessPodGetter, getLogs HostProcessLogGetter) ([]byte, error) {
 	pod, err := getPod(ctx)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -746,15 +746,15 @@ func getHostProcessLogsForUID(ctx context.Context, podName string, expectedUID t
 	return output, err
 }
 
-// runHostProcessPS runs a PowerShell command on a Windows node using one explicitly created HostProcess pod.
+// RunHostProcessPS runs a PowerShell command on a Windows node using one explicitly created HostProcess pod.
 // The same pod is polled and its logs are retried; the command is never rerun and the pod is never recreated.
-func runHostProcessPS(oc *exutil.CLI, nodeName, image, psCommand string, waitForCompletion ...bool) (string, error) {
-	return runHostProcessPSWithContext(g.GinkgoT().Context(), oc, nodeName, image, psCommand, waitForCompletion...)
+func RunHostProcessPS(oc *exutil.CLI, nodeName, image, psCommand string, waitForCompletion ...bool) (string, error) {
+	return RunHostProcessPSWithContext(g.GinkgoT().Context(), oc, nodeName, image, psCommand, waitForCompletion...)
 }
 
-// runHostProcessPSWithContext is the context-aware form used by bounded callers. The supplied context owns pod
+// RunHostProcessPSWithContext is the context-aware form used by bounded callers. The supplied context owns pod
 // creation, completion polling, diagnostics, and log retrieval; cleanup remains independently bounded.
-func runHostProcessPSWithContext(ctx context.Context, oc *exutil.CLI, nodeName, image, psCommand string,
+func RunHostProcessPSWithContext(ctx context.Context, oc *exutil.CLI, nodeName, image, psCommand string,
 	waitForCompletion ...bool) (string, error) {
 	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {
@@ -765,25 +765,25 @@ func runHostProcessPSWithContext(ctx context.Context, oc *exutil.CLI, nodeName, 
 		nodeSafe = nodeSafe[:20]
 	}
 	podName := fmt.Sprintf("hpc-%s-%x", nodeSafe, b)
-	pods := oc.AdminKubeClient().CoreV1().Pods(wmcoNamespace)
+	pods := oc.AdminKubeClient().CoreV1().Pods(WMCONamespace)
 
 	e2e.Logf("[HostProcess] Creating pod %s on node %s", podName, nodeName)
-	createdPod, err := createHostProcessPod(ctx, newHostProcessPod(podName, nodeName, image, psCommand),
+	createdPod, err := CreateHostProcessPod(ctx, newHostProcessPod(podName, nodeName, image, psCommand),
 		func(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 			return pods.Create(ctx, pod, metav1.CreateOptions{})
 		})
 	if createdPod != nil && createdPod.UID != "" {
 		defer func() {
 			e2e.Logf("[HostProcess] Pod %s cleanup attempt started", podName)
-			if err := cleanupHostProcessPod(podName, createdPod.UID, pods.Delete); err != nil {
-				e2e.Logf("[HostProcess] Pod %s cleanup request failed: category=%s", podName, safeKubernetesAPIError(err))
+			if err := CleanupHostProcessPod(podName, createdPod.UID, pods.Delete); err != nil {
+				e2e.Logf("[HostProcess] Pod %s cleanup request failed: category=%s", podName, SafeKubernetesAPIError(err))
 				return
 			}
 			e2e.Logf("[HostProcess] Pod %s cleanup request completed (pod may already have been absent)", podName)
 		}()
 	}
 	if err != nil {
-		e2e.Logf("[HostProcess] Pod %s creation failed: category=%s", podName, safeKubernetesAPIError(err))
+		e2e.Logf("[HostProcess] Pod %s creation failed: category=%s", podName, SafeKubernetesAPIError(err))
 		return "", fmt.Errorf("failed to create HostProcess pod %s on %s: %w", podName, nodeName, err)
 	}
 	e2e.Logf("[HostProcess] Pod %s creation request accepted: uid=%s", podName, createdPod.UID)
@@ -793,22 +793,22 @@ func runHostProcessPSWithContext(ctx context.Context, oc *exutil.CLI, nodeName, 
 		return "", nil
 	}
 
-	events := oc.AdminKubeClient().CoreV1().Events(wmcoNamespace)
-	state := &hostProcessPodState{}
+	events := oc.AdminKubeClient().CoreV1().Events(WMCONamespace)
+	state := &HostProcessPodState{}
 	logLines := func(lines []string) {
 		for _, line := range lines {
 			e2e.Logf("[HostProcess] Pod %s lifecycle: %s", podName, line)
 		}
 	}
 	collectDiagnostics := func(ctx context.Context, uid types.UID) {
-		logLines(collectHostProcessEventDiagnostics(ctx, wmcoNamespace, uid, events.List))
+		logLines(collectHostProcessEventDiagnostics(ctx, WMCONamespace, uid, events.List))
 	}
 	getPod := func(ctx context.Context) (*corev1.Pod, error) {
 		return pods.Get(ctx, podName, metav1.GetOptions{})
 	}
 
-	terminalPhase, pollErr := waitForHostProcessPodCompletion(ctx, podName, createdPod.UID, getPod,
-		state, logLines, collectDiagnostics, defaultHostProcessCompletionConfig())
+	terminalPhase, pollErr := WaitForHostProcessPodCompletion(ctx, podName, createdPod.UID, getPod,
+		state, logLines, collectDiagnostics, DefaultHostProcessCompletionConfig())
 	if pollErr != nil {
 		return "", hostProcessCompletionError(podName, pollErr)
 	}
@@ -819,11 +819,11 @@ func runHostProcessPSWithContext(ctx context.Context, oc *exutil.CLI, nodeName, 
 		cancel()
 	}
 
-	logOutput, logErr := retrieveHostProcessLogs(ctx, func(ctx context.Context) ([]byte, error) {
-		return getHostProcessLogsForUID(ctx, podName, createdPod.UID, getPod,
+	logOutput, logErr := RetrieveHostProcessLogs(ctx, func(ctx context.Context) ([]byte, error) {
+		return GetHostProcessLogsForUID(ctx, podName, createdPod.UID, getPod,
 			func(ctx context.Context) ([]byte, error) {
 				return pods.GetLogs(podName, &corev1.PodLogOptions{}).DoRaw(ctx)
 			})
-	}, defaultHostProcessLogRetryConfig())
+	}, DefaultHostProcessLogRetryConfig())
 	return hostProcessCommandResult(nodeName, podName, terminalPhase, logOutput, logErr)
 }

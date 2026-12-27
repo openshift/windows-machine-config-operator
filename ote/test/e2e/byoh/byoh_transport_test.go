@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"bytes"
@@ -12,6 +12,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 func TestWaitForHostProcessOutputRetriesEmpty(t *testing.T) {
@@ -91,23 +93,23 @@ func TestWaitForHostProcessOutputRetriesTransientError(t *testing.T) {
 }
 
 func TestReconcileAmbiguousHostProcessPod(t *testing.T) {
-	pod := newHostProcessCommandPod("ambiguous-pod", "node", "image", []string{"command"})
+	pod := winc.NewHostProcessCommandPod("ambiguous-pod", "node", "image", []string{"command"})
 	pod.Spec.NodeName, pod.Spec.NodeSelector = "node", nil
 	created := pod.DeepCopy()
 	created.UID = "observed-uid"
 	client := fake.NewSimpleClientset(created)
 
-	reconciled, err := reconcileAmbiguousHostProcessPod(context.Background(), client.CoreV1().Pods(wmcoNamespace), pod)
+	reconciled, err := reconcileAmbiguousHostProcessPod(context.Background(), client.CoreV1().Pods(winc.WMCONamespace), pod)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reconciled == nil || reconciled.UID != "observed-uid" {
 		t.Fatalf("ambiguous pod was not reconciled: %#v", reconciled)
 	}
-	if err := cleanupHostProcessPod(pod.Name, reconciled.UID, client.CoreV1().Pods(wmcoNamespace).Delete); err != nil {
+	if err := winc.CleanupHostProcessPod(pod.Name, reconciled.UID, client.CoreV1().Pods(winc.WMCONamespace).Delete); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.CoreV1().Pods(wmcoNamespace).Get(context.Background(), pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := client.CoreV1().Pods(winc.WMCONamespace).Get(context.Background(), pod.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("reconciled pod was not cleaned up: %v", err)
 	}
 }

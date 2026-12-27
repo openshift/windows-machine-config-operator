@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"bytes"
@@ -17,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 // encryptUsernameForTest mirrors pkg/crypto.EncryptToJSONString to produce annotations as WMCO writes them.
@@ -39,7 +41,7 @@ func encryptUsernameForTest(t *testing.T, plaintext string, key []byte) string {
 
 func testPrivateKey(t *testing.T) []byte {
 	t.Helper()
-	key, err := newRSAPrivateKeyPEM()
+	key, err := winc.NewRSAPrivateKeyPEM()
 	require.NoError(t, err)
 	return key
 }
@@ -47,12 +49,12 @@ func testPrivateKey(t *testing.T) []byte {
 // annotateForKey sets the annotations WMCO applies to a BYOH Node configured with the given key.
 func annotateForKey(t *testing.T, node *corev1.Node, key []byte, username string) {
 	t.Helper()
-	hash, err := publicKeyHashFromPrivateKeyBytes(key)
+	hash, err := winc.PublicKeyHashFromPrivateKeyBytes(key)
 	require.NoError(t, err)
 	if node.Annotations == nil {
 		node.Annotations = map[string]string{}
 	}
-	node.Annotations[pubKeyHashAnno] = hash
+	node.Annotations[winc.PubKeyHashAnno] = hash
 	node.Annotations[usernameAnno] = encryptUsernameForTest(t, username, key)
 }
 
@@ -76,7 +78,7 @@ func TestDecryptUsernameAnnotation(t *testing.T) {
 }
 
 func TestAuthorizeKeyCommand(t *testing.T) {
-	authorizedKey, err := authorizedKeyFromPrivateKey(testPrivateKey(t))
+	authorizedKey, err := winc.AuthorizedKeyFromPrivateKey(testPrivateKey(t))
 	require.NoError(t, err)
 	command, err := authorizeKeyCommand(authorizedKey)
 	require.NoError(t, err)
@@ -191,9 +193,9 @@ func rotationFixture(t *testing.T) *rotationTestFixture {
 	_, err = client.CoreV1().Nodes().Create(ctx, reusable, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: privateKeySecret, Namespace: wmcoNamespace, UID: "secret"},
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: privateKeySecret, Namespace: winc.WMCONamespace, UID: "secret"},
 		Data: map[string][]byte{privateKeySecretKey: original}}
-	_, err = client.CoreV1().Secrets(wmcoNamespace).Create(ctx, secret, metav1.CreateOptions{})
+	_, err = client.CoreV1().Secrets(winc.WMCONamespace).Create(ctx, secret, metav1.CreateOptions{})
 	require.NoError(t, err)
 
 	fixture := &rotationTestFixture{client: client, reusable: reusable.Name}
@@ -227,7 +229,7 @@ func rotationFixture(t *testing.T) *rotationTestFixture {
 
 func (fx *rotationTestFixture) secretKey(t *testing.T) []byte {
 	t.Helper()
-	secret, err := fx.client.CoreV1().Secrets(wmcoNamespace).Get(context.Background(), privateKeySecret, metav1.GetOptions{})
+	secret, err := fx.client.CoreV1().Secrets(winc.WMCONamespace).Get(context.Background(), privateKeySecret, metav1.GetOptions{})
 	require.NoError(t, err)
 	return secret.Data[privateKeySecretKey]
 }
@@ -250,7 +252,7 @@ func TestBYOHKeyRotationRotateAndRestore(t *testing.T) {
 	require.NoError(t, r.verifyPreconditions(ctx))
 	require.NoError(t, r.authorizeReplacement(ctx))
 	require.Len(t, fx.checks, 1)
-	authorizedKey, err := authorizedKeyFromPrivateKey(r.replacement)
+	authorizedKey, err := winc.AuthorizedKeyFromPrivateKey(r.replacement)
 	require.NoError(t, err)
 	require.Contains(t, fx.checks[0], authorizedKey)
 
@@ -309,10 +311,10 @@ func TestBYOHKeyRotationRefusesForeignSecret(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fx := rotationFixture(t)
-			secret, err := fx.client.CoreV1().Secrets(wmcoNamespace).Get(context.Background(), privateKeySecret, metav1.GetOptions{})
+			secret, err := fx.client.CoreV1().Secrets(winc.WMCONamespace).Get(context.Background(), privateKeySecret, metav1.GetOptions{})
 			require.NoError(t, err)
 			mutate(secret)
-			require.NoError(t, fx.client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), secret, wmcoNamespace))
+			require.NoError(t, fx.client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), secret, winc.WMCONamespace))
 			fx.client.ClearActions()
 
 			require.ErrorContains(t, fx.rotation.rotate(context.Background()), "refusing update")
@@ -329,7 +331,7 @@ func TestBYOHKeyRotationConfirmsUncertainWrites(t *testing.T) {
 		fx := rotationFixture(t)
 		fx.client.PrependReactor("update", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
 			secret := action.(ktesting.UpdateAction).GetObject().(*corev1.Secret)
-			require.NoError(t, fx.client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), secret, wmcoNamespace))
+			require.NoError(t, fx.client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"), secret, winc.WMCONamespace))
 			return true, nil, errors.New("connection reset")
 		})
 		require.NoError(t, fx.rotation.setSecret(context.Background(), fx.rotation.replacement))
@@ -422,13 +424,13 @@ func withdrawObserver(t *testing.T, fx *rotationTestFixture) *withdrawObservatio
 	observed := &withdrawObservation{}
 	fx.client.PrependReactor("update", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
 		cm := action.(ktesting.UpdateAction).GetObject().(*corev1.ConfigMap)
-		if cm.Name != suppliedInstances || cm.Namespace != wmcoNamespace {
+		if cm.Name != suppliedInstances || cm.Namespace != winc.WMCONamespace {
 			return false, nil, nil
 		}
 		// Reactors run under the fake clientset's action lock, so the Secret and the
 		// Node are read through the tracker directly: a typed client call from inside
 		// the reactor would re-enter the reactor chain and deadlock.
-		secretObj, err := fx.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("secrets"), wmcoNamespace, privateKeySecret)
+		secretObj, err := fx.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("secrets"), winc.WMCONamespace, privateKeySecret)
 		if err != nil {
 			return false, nil, err
 		}
@@ -447,7 +449,7 @@ func withdrawObserver(t *testing.T, fx *rotationTestFixture) *withdrawObservatio
 			observed.nodeAnnotations = "node-gone"
 			return false, nil, nil
 		}
-		observed.nodeAnnotations = annotationKeyState(t, fx, node.(*corev1.Node).Annotations[pubKeyHashAnno])
+		observed.nodeAnnotations = annotationKeyState(t, fx, node.(*corev1.Node).Annotations[winc.PubKeyHashAnno])
 		require.NoError(t, fx.client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("nodes"), "", nodeName))
 		return false, nil, nil
 	})
@@ -456,9 +458,9 @@ func withdrawObserver(t *testing.T, fx *rotationTestFixture) *withdrawObservatio
 
 func annotationKeyState(t *testing.T, fx *rotationTestFixture, hash string) string {
 	t.Helper()
-	originalHash, err := publicKeyHashFromPrivateKeyBytes(fx.rotation.original)
+	originalHash, err := winc.PublicKeyHashFromPrivateKeyBytes(fx.rotation.original)
 	require.NoError(t, err)
-	replacementHash, err := publicKeyHashFromPrivateKeyBytes(fx.rotation.replacement)
+	replacementHash, err := winc.PublicKeyHashFromPrivateKeyBytes(fx.rotation.replacement)
 	require.NoError(t, err)
 	switch hash {
 	case originalHash:
@@ -474,7 +476,7 @@ func selectedNodeAnnotationKeyState(t *testing.T, fx *rotationTestFixture) strin
 	t.Helper()
 	node, err := fx.client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("nodes"), "", fx.rotation.lifecycle.node.Name)
 	require.NoError(t, err)
-	return annotationKeyState(t, fx, node.(*corev1.Node).Annotations[pubKeyHashAnno])
+	return annotationKeyState(t, fx, node.(*corev1.Node).Annotations[winc.PubKeyHashAnno])
 }
 
 func byohRotationCleanupFixture(t *testing.T) (*rotationTestFixture, *withdrawObservation) {
@@ -535,7 +537,7 @@ func TestBYOHKeyRotationCleanupDeconfiguresBeforeRestoreWhenConverged(t *testing
 
 func keyState(t *testing.T, fx *rotationTestFixture) string {
 	t.Helper()
-	secret, err := fx.client.CoreV1().Secrets(wmcoNamespace).Get(context.Background(), privateKeySecret, metav1.GetOptions{})
+	secret, err := fx.client.CoreV1().Secrets(winc.WMCONamespace).Get(context.Background(), privateKeySecret, metav1.GetOptions{})
 	require.NoError(t, err)
 	key := secret.Data[privateKeySecretKey]
 	switch {

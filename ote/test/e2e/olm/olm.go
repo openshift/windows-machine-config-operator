@@ -1,4 +1,4 @@
-package winc
+package olm
 
 import (
 	"fmt"
@@ -11,6 +11,8 @@ import (
 	compat_otp "github.com/openshift/origin/test/extended/util/compat_otp"
 	"k8s.io/apimachinery/pkg/util/wait"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 // generateSubscriptionYAML returns a Subscription that installs WMCO into namespace from the
@@ -32,7 +34,7 @@ spec:
   name: %s
   source: %s
   sourceNamespace: %s
-`, wmcoDeploymentName, namespace, channelLine, wmcoDeploymentName, source, sourceNamespace)
+`, winc.WMCODeploymentName, namespace, channelLine, winc.WMCODeploymentName, source, sourceNamespace)
 }
 
 // generateOperatorGroupYAML returns an OperatorGroup for WMCO scoped to namespace.
@@ -47,7 +49,7 @@ metadata:
 spec:
   targetNamespaces:
   - %s
-`, wmcoDeploymentName, namespace, namespace)
+`, winc.WMCODeploymentName, namespace, namespace)
 }
 
 // wmcoSubscription returns the CatalogSource name and namespace backing the WMCO Subscription in
@@ -125,7 +127,7 @@ func waitForCatalogSourceReady(oc *exutil.CLI, namespace, name string, timeout t
 }
 
 func wmcoSubscription(oc *exutil.CLI, namespace string) (source, sourceNamespace, channel string, installed bool, err error) {
-	filter := ".items[?(@.spec.name=='" + wmcoDeploymentName + "')]"
+	filter := ".items[?(@.spec.name=='" + winc.WMCODeploymentName + "')]"
 	out, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 		"subscription", "-n", namespace,
 		"-o=jsonpath={range "+filter+"}{.spec.source}{\"|\"}{.spec.sourceNamespace}{\"|\"}{.spec.channel}{end}").Output()
@@ -140,17 +142,6 @@ func wmcoSubscription(oc *exutil.CLI, namespace string) (source, sourceNamespace
 		return "", "", "", false, nil
 	}
 	return fields[0], fields[1], strings.TrimSpace(fields[2]), true, nil
-}
-
-// deleteResourceAndWait deletes a resource and ignores a resource that is already gone.
-// An empty namespace targets a cluster scoped resource.
-func deleteResourceAndWait(oc *exutil.CLI, resourceType, name, namespace string) error {
-	args := []string{resourceType, name, "--ignore-not-found", "--wait=true"}
-	if namespace != "" {
-		args = append(args, "-n", namespace)
-	}
-	_, err := oc.AsAdmin().WithoutNamespace().Run("delete").Args(args...).Output()
-	return err
 }
 
 // installWMCO installs WMCO from source into namespace and waits for its Deployment to become
@@ -170,7 +161,7 @@ metadata:
     pod-security.kubernetes.io/enforce: privileged
     openshift.io/cluster-monitoring: "True"
 `, namespace)
-	o.Expect(createResourceFromString(oc, "", namespaceManifest)).NotTo(o.HaveOccurred(),
+	o.Expect(winc.CreateResourceFromString(oc, "", namespaceManifest)).NotTo(o.HaveOccurred(),
 		"Failed to apply the namespace %s", namespace)
 
 	namespaceActiveErr := wait.Poll(5*time.Second, time.Minute, func() (bool, error) {
@@ -200,28 +191,28 @@ metadata:
 			e2e.Logf("Warning: CSVs may still exist in %s after deletion, continuing anyway: %v", namespace, csvGoneErr)
 		}
 		oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-			"operatorgroup", wmcoDeploymentName, "-n", namespace, "--ignore-not-found").Execute()
+			"operatorgroup", winc.WMCODeploymentName, "-n", namespace, "--ignore-not-found").Execute()
 		oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-			"subscription", wmcoDeploymentName, "-n", namespace, "--ignore-not-found").Execute()
+			"subscription", winc.WMCODeploymentName, "-n", namespace, "--ignore-not-found").Execute()
 
-		if err := createResourceFromString(oc, namespace, generateSubscriptionYAML(namespace, source, sourceNamespace, channel)); err != nil {
+		if err := winc.CreateResourceFromString(oc, namespace, generateSubscriptionYAML(namespace, source, sourceNamespace, channel)); err != nil {
 			e2e.Logf("Error applying the WMCO Subscription: %v", err)
 			return false, nil
 		}
-		if err := createResourceFromString(oc, namespace, generateOperatorGroupYAML(namespace)); err != nil {
+		if err := winc.CreateResourceFromString(oc, namespace, generateOperatorGroupYAML(namespace)); err != nil {
 			e2e.Logf("Error applying the WMCO OperatorGroup: %v", err)
 			return false, nil
 		}
 		if err := wait.Poll(20*time.Second, 5*time.Minute, func() (bool, error) {
-			return checkWorkloadCreated(oc, wmcoDeploymentName, namespace, 1), nil
+			return winc.CheckWorkloadCreated(oc, winc.WMCODeploymentName, namespace, 1), nil
 		}); err != nil {
 			e2e.Logf("WMCO deployment did not become ready in %s, retrying: %v", namespace, err)
 			oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-				"subscription", wmcoDeploymentName, "-n", namespace, "--ignore-not-found").Execute()
+				"subscription", winc.WMCODeploymentName, "-n", namespace, "--ignore-not-found").Execute()
 			oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-				"operatorgroup", wmcoDeploymentName, "-n", namespace, "--ignore-not-found").Execute()
+				"operatorgroup", winc.WMCODeploymentName, "-n", namespace, "--ignore-not-found").Execute()
 			oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-				"csv", "-l", "operators.coreos.com/"+wmcoDeploymentName, "-n", namespace, "--ignore-not-found").Execute()
+				"csv", "-l", "operators.coreos.com/"+winc.WMCODeploymentName, "-n", namespace, "--ignore-not-found").Execute()
 			return false, nil
 		}
 
@@ -275,7 +266,7 @@ func uninstallWMCOWithError(oc *exutil.CLI, namespace string, deleteNamespace bo
 	// The operator pod holds a host port on the control plane node, so a reinstall in another
 	// namespace cannot schedule until this deployment is gone.
 	deploymentGoneErr := wait.PollImmediate(5*time.Second, 2*time.Minute, func() (bool, error) {
-		out, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("deployment", wmcoDeploymentName,
+		out, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("deployment", winc.WMCODeploymentName,
 			"-n", namespace, "--ignore-not-found", "-o=name").Output()
 		if err != nil {
 			return false, nil

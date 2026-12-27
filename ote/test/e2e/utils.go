@@ -3,8 +3,12 @@ package winc
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -43,23 +47,23 @@ import (
 var (
 	mcoNamespace       = "openshift-machine-api"
 	capiNamespace      = "openshift-cluster-api"
-	wmcoNamespace      = "openshift-windows-machine-config-operator"
-	wmcoDeployment     = "deployment.apps/windows-machine-config-operator"
-	wmcoDeploymentName = "windows-machine-config-operator"
-	iaasPlatform       string
+	WMCONamespace      = "openshift-windows-machine-config-operator"
+	WMCODeployment     = "deployment.apps/windows-machine-config-operator"
+	WMCODeploymentName = "windows-machine-config-operator"
+	IaasPlatform       string
 	windowsNodeLabel   = "kubernetes.io/os=windows"
-	linuxNodeLabel     = "kubernetes.io/os=linux"
-	workerRoleLabel    = "node-role.kubernetes.io/worker"
+	LinuxNodeLabel     = "kubernetes.io/os=linux"
+	WorkerRoleLabel    = "node-role.kubernetes.io/worker"
 
 	machineLabel      = "machine.openshift.io/os-id=Windows"
 	machinesGVR       = schema.GroupVersionResource{Group: "machine.openshift.io", Version: "v1beta1", Resource: "machines"}
-	pubKeyHashAnno    = "windowsmachineconfig.openshift.io/pub-key-hash"
-	windowsDebugImage = "mcr.microsoft.com/powershell:lts-nanoserver-ltsc2022"
+	PubKeyHashAnno    = "windowsmachineconfig.openshift.io/pub-key-hash"
+	WindowsDebugImage = "mcr.microsoft.com/powershell:lts-nanoserver-ltsc2022"
 	// TODO: add a Windows Server 2025 debug image (mcr.microsoft.com/powershell:lts-nanoserver-ltsc2025) once
 	// Microsoft publishes one. MCR currently has no PowerShell image for Windows Server 2025, so workloads on a
 	// 2025 node must be supplied with an image that ships pwsh.exe for that build.
 	linuxDebugImage  = "registry.access.redhat.com/ubi9/ubi:latest"
-	defaultWindowsMS = "windows"
+	DefaultWindowsMS = "windows"
 
 	tlsRecoveryClusterOperators = []string{"authentication", "kube-apiserver", "openshift-apiserver"}
 )
@@ -161,20 +165,20 @@ func annotateNodeForReconfiguration(oc *exutil.CLI, machineSetName, preferred st
 	return ""
 }
 
-// reconfigurationStableChecks is how many consecutive clean polls waitWMCOReconfigurationComplete
+// reconfigurationStableChecks is how many consecutive clean polls WaitWMCOReconfigurationComplete
 // requires. WMCO does not cordon the node the instant it is asked to reconfigure: a node observed
 // converged can start a fresh pass seconds later, so the absence of in-progress markers on a
 // single poll cannot distinguish "finished" from "not started yet".
 const reconfigurationStableChecks = 6
 
-// waitWMCOReconfigurationComplete blocks until WMCO has finished reconfiguring the given Windows
+// WaitWMCOReconfigurationComplete blocks until WMCO has finished reconfiguring the given Windows
 // node and left it that way. A restored version annotation is not a sufficient completion signal:
 // WICD rewrites it early, while WMCO still holds the node cordoned and labelled upgrading, pending
 // a reboot, and with its CNI torn down. Pods scheduled onto a node in that state sit in
 // ContainerCreating with "cni plugin not initialized" until they time out. Any test that triggers a
 // reconfiguration must call this before returning, or it hands an unusable node to whatever runs
 // next.
-func waitWMCOReconfigurationComplete(oc *exutil.CLI, windowsNodeName string, timeout time.Duration) {
+func WaitWMCOReconfigurationComplete(oc *exutil.CLI, windowsNodeName string, timeout time.Duration) {
 	const versionKey = `{.metadata.annotations.windowsmachineconfig\.openshift\.io/version}`
 	const desiredVersionKey = `{.metadata.annotations.windowsmachineconfig\.openshift\.io/desired-version}`
 	// The scalars come first so the maps, whose values are free-form, cannot contain the separator.
@@ -222,8 +226,8 @@ func waitWMCOReconfigurationComplete(oc *exutil.CLI, windowsNodeName string, tim
 		fmt.Sprintf("node %s did not settle after WMCO reconfiguration within %v", windowsNodeName, timeout))
 }
 
-// getWindowsHostNames returns the hostnames of all Windows nodes in the cluster.
-func getWindowsHostNames(oc *exutil.CLI) []string {
+// GetWindowsHostNames returns the hostnames of all Windows nodes in the cluster.
+func GetWindowsHostNames(oc *exutil.CLI) []string {
 	winHostNames, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("nodes", "-l", windowsNodeLabel, "-o=jsonpath={.items[*].status.addresses[?(@.type==\"Hostname\")].address}").Output()
 	o.Expect(err).NotTo(o.HaveOccurred())
 	if winHostNames == "" {
@@ -232,8 +236,8 @@ func getWindowsHostNames(oc *exutil.CLI) []string {
 	return strings.Split(winHostNames, " ")
 }
 
-// getWindowsInternalIPs returns the internal IP addresses of all Windows nodes.
-func getWindowsInternalIPs(oc *exutil.CLI) []string {
+// GetWindowsInternalIPs returns the internal IP addresses of all Windows nodes.
+func GetWindowsInternalIPs(oc *exutil.CLI) []string {
 	winInternalIPs, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("nodes", "-l", windowsNodeLabel, "-o=jsonpath={.items[*].status.addresses[?(@.type==\"InternalIP\")].address}").Output()
 	o.Expect(err).NotTo(o.HaveOccurred())
 	if winInternalIPs == "" {
@@ -323,8 +327,8 @@ func getMetricsFromCluster(oc *exutil.CLI, metric string) string {
 // getWMCOVersionFromLogs extracts the WMCO version string from operator pod logs.
 func getWMCOVersionFromLogs(oc *exutil.CLI) (string, error) {
 	log, err := oc.AsAdmin().WithoutNamespace().
-		Run("logs").Args(wmcoDeployment,
-		"-n", wmcoNamespace).Output()
+		Run("logs").Args(WMCODeployment,
+		"-n", WMCONamespace).Output()
 	if err != nil {
 		return "", fmt.Errorf("fetching WMCO logs: %w", err)
 	}
@@ -412,16 +416,16 @@ func getValueFromText(body []byte, searchVal string) string {
 	return ""
 }
 
-// isNone returns true if the cluster platform is None or no Windows machines exist.
-func isNone(oc *exutil.CLI) bool {
+// IsNone returns true if the cluster platform is None or no Windows machines exist.
+func IsNone(oc *exutil.CLI) bool {
 	output, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("infrastructure", "cluster", "-o=jsonpath={.status.platformStatus.type}").Output()
-	e2e.Logf("isNone: platform=%q err=%v", output, err)
+	e2e.Logf("IsNone: platform=%q err=%v", output, err)
 	if err == nil && strings.ToLower(output) == "none" {
 		return true
 	}
 
 	machines, mErr := oc.AsAdmin().WithoutNamespace().Run("get").Args("machines", "-l", machineLabel, "-n", "openshift-machine-api", "-o=jsonpath={.items[*].metadata.name}").Output()
-	e2e.Logf("isNone: Windows machines (label %s)=%q err=%v", machineLabel, machines, mErr)
+	e2e.Logf("IsNone: Windows machines (label %s)=%q err=%v", machineLabel, machines, mErr)
 
 	if mErr != nil {
 		e2e.Logf("Unable to query Windows machines: %v", mErr)
@@ -436,8 +440,8 @@ func isNone(oc *exutil.CLI) bool {
 	return true
 }
 
-// execInPod runs a command inside a pod via oc exec, replacing SSH/bastion access (WINC-1931).
-func execInPod(oc *exutil.CLI, namespace, resource string, cmd ...string) (string, error) {
+// ExecInPod runs a command inside a pod via oc exec, replacing SSH/bastion access (WINC-1931).
+func ExecInPod(oc *exutil.CLI, namespace, resource string, cmd ...string) (string, error) {
 	args := append([]string{"-n", namespace, resource, "--"}, cmd...)
 	return oc.AsAdmin().WithoutNamespace().Run("exec").Args(args...).Output()
 }
@@ -488,10 +492,10 @@ func waitUntilWMCOStatusChanged(oc *exutil.CLI, message string, sinceTime string
 
 		if sinceTime == "" {
 			logs, err = oc.AsAdmin().WithoutNamespace().Run("logs").
-				Args(wmcoDeployment, "-n", wmcoNamespace).Output()
+				Args(WMCODeployment, "-n", WMCONamespace).Output()
 		} else {
 			logs, err = oc.AsAdmin().WithoutNamespace().Run("logs").
-				Args(wmcoDeployment, "-n", wmcoNamespace, "--since="+sinceTime).Output()
+				Args(WMCODeployment, "-n", WMCONamespace, "--since="+sinceTime).Output()
 		}
 
 		if err != nil {
@@ -518,7 +522,7 @@ func waitUntilWMCOStatusChanged(oc *exutil.CLI, message string, sinceTime string
 // derivePublicKeyFromSecret reads the cloud-private-key secret and derives the SSH public key.
 func derivePublicKeyFromSecret(oc *exutil.CLI) string {
 	encodedKey, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-		"secret", "cloud-private-key", "-n", wmcoNamespace,
+		"secret", "cloud-private-key", "-n", WMCONamespace,
 		"-o=jsonpath={.data.private-key\\.pem}").Output()
 	o.Expect(err).NotTo(o.HaveOccurred(), "failed to get cloud-private-key secret")
 	o.Expect(encodedKey).NotTo(o.BeEmpty(), "cloud-private-key secret has no private-key.pem data")
@@ -603,7 +607,7 @@ var windowsDiagnosticOutput = func(oc *exutil.CLI, args ...string) (string, erro
 	return oc.AsAdmin().WithoutNamespace().Run("get").Args(args...).Output()
 }
 
-var windowsDiagnosticHostProcess = runHostProcessPSWithContext
+var windowsDiagnosticHostProcess = RunHostProcessPSWithContext
 
 // captureWindowsNodeStatus reports Windows node readiness columns through the diagnostic output binding.
 // Query failures are logged; this legacy output call does not receive the supplied context.
@@ -648,7 +652,7 @@ func (diagnostics *windowsNodeDiagnostics) captureNodeConditions(ctx context.Con
 func captureWMCOStatus(ctx context.Context, oc *exutil.CLI) {
 	e2e.Logf("=== WMCO Operator Pod Status ===")
 	wmcoPods, err := windowsDiagnosticOutput(oc,
-		"pods", "-n", wmcoNamespace,
+		"pods", "-n", WMCONamespace,
 		"-l", "app=windows-machine-config-operator",
 		"-o=custom-columns=NAME:.metadata.name,PHASE:.status.phase")
 	if err != nil {
@@ -661,7 +665,7 @@ func captureWMCOStatus(ctx context.Context, oc *exutil.CLI) {
 // captureNodeEvents uses the saved node list to log event type/reason summaries.
 // It checks cancellation before each node and ignores query failures without requesting free-form event messages.
 func (diagnostics *windowsNodeDiagnostics) captureNodeEvents(ctx context.Context, oc *exutil.CLI) {
-	e2e.Logf("=== Events for Windows Nodes (summary) ===")
+	e2e.Logf("=== Events for Windows Nodes (Summary) ===")
 	for _, nodeName := range diagnostics.nodeNames {
 		if ctx.Err() != nil {
 			return
@@ -682,7 +686,7 @@ func (diagnostics *windowsNodeDiagnostics) captureNodeEvents(ctx context.Context
 func captureWICDStatus(ctx context.Context, oc *exutil.CLI) {
 	e2e.Logf("=== WICD Pod Status ===")
 	wicdPods, err := windowsDiagnosticOutput(oc,
-		"pods", "-n", wmcoNamespace,
+		"pods", "-n", WMCONamespace,
 		"-l", "app=windows-instance-config-daemon",
 		"-o=custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PHASE:.status.phase,READY:.status.conditions[?(@.type==\"Ready\")].status")
 	if err != nil {
@@ -718,7 +722,7 @@ func (diagnostics *windowsNodeDiagnostics) captureServiceStatus(ctx context.Cont
 			return strings.TrimSpace(nodeReady) == "True", err
 		},
 		func(ctx context.Context, nodeName string) (string, error) {
-			return windowsDiagnosticHostProcess(ctx, oc, nodeName, windowsDebugImage,
+			return windowsDiagnosticHostProcess(ctx, oc, nodeName, WindowsDebugImage,
 				"Get-Service kubelet,windows-instance-config-daemon,containerd | Format-Table -AutoSize | Out-String -Width 200")
 		})
 }
@@ -798,7 +802,7 @@ func pollWindowsNodesReadyWithContext(ctx context.Context, oc *exutil.CLI, expec
 	})
 }
 
-func waitWindowsNodesReady(oc *exutil.CLI, expectedCount int, timeout time.Duration) {
+func WaitWindowsNodesReady(oc *exutil.CLI, expectedCount int, timeout time.Duration) {
 	pollErr := pollWindowsNodesReady(oc, expectedCount, timeout)
 	compat_otp.AssertWaitPollNoErr(pollErr, fmt.Sprintf("timed out waiting for %d Windows nodes to be Ready after %v", expectedCount, timeout))
 }
@@ -820,7 +824,7 @@ func nodeReadiness(output string) map[string]bool {
 }
 
 // readyMachineSetNodes returns the names in machineNodeNames that report Ready in readiness.
-// Only nodes registered by the Machines of the MachineSet are considered: waitWindowsNodesReady
+// Only nodes registered by the Machines of the MachineSet are considered: WaitWindowsNodesReady
 // counts every Windows node in the cluster, so a node belonging to another MachineSet or left over
 // from another test satisfies it even when no Machine of the set has joined.
 func readyMachineSetNodes(machineNodeNames []string, readiness map[string]bool) []string {
@@ -863,9 +867,9 @@ func machineSetNodeNames(oc *exutil.CLI, machineSetName string) ([]string, error
 	return names, nil
 }
 
-// waitForMachineSetNodesReady waits until expectedCount nodes registered by the Machines of
+// WaitForMachineSetNodesReady waits until expectedCount nodes registered by the Machines of
 // machineSetName are Ready.
-func waitForMachineSetNodesReady(oc *exutil.CLI, machineSetName string, expectedCount int, timeout time.Duration) {
+func WaitForMachineSetNodesReady(oc *exutil.CLI, machineSetName string, expectedCount int, timeout time.Duration) {
 	pollErr := wait.Poll(15*time.Second, timeout, func() (bool, error) {
 		nodeNames, err := machineSetNodeNames(oc, machineSetName)
 		if err != nil {
@@ -910,7 +914,7 @@ func (s machineSetSnapshot) settledAfter(prev machineSetSnapshot, unchangedFor, 
 // observeWindowsMachineSet reads the current state of machineSetName, including the Machines that
 // are already being deleted, so that a replacement in flight is not mistaken for a converged set.
 func observeWindowsMachineSet(oc *exutil.CLI, machineSetName string) (machineSetSnapshot, error) {
-	replicas, err := getMachineSetReplicas(oc, machineSetName)
+	replicas, err := GetMachineSetReplicas(oc, machineSetName)
 	if err != nil {
 		return machineSetSnapshot{}, err
 	}
@@ -948,12 +952,12 @@ func observeWindowsMachineSet(oc *exutil.CLI, machineSetName string) (machineSet
 	return snapshot, nil
 }
 
-// waitForWindowsMachineSetSettled waits until the Windows MachineSet has converged and its
+// WaitForWindowsMachineSetSettled waits until the Windows MachineSet has converged and its
 // Machines have been unchanged for settle. Call it at the end of specs that delete or recreate
 // Machines, and at the start of specs that cache node names: WMCO remediates Machines by deleting
 // them and the MachineSet then replaces them, so a node can disappear minutes after the spec that
 // caused the churn returned.
-func waitForWindowsMachineSetSettled(ctx context.Context, oc *exutil.CLI, machineSetName string, timeout, settle time.Duration) {
+func WaitForWindowsMachineSetSettled(ctx context.Context, oc *exutil.CLI, machineSetName string, timeout, settle time.Duration) {
 	var (
 		prev       machineSetSnapshot
 		havePrev   bool
@@ -1047,17 +1051,17 @@ func waitForMachineSetNode(oc *exutil.CLI, machineSetName string, timeout time.D
 // getLatestServicesCMData returns the services JSON data from the most recently created windows-services ConfigMap
 func getLatestServicesCMData(oc *exutil.CLI) (string, error) {
 	cmNames, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-		"configmap", "-n", wmcoNamespace,
+		"configmap", "-n", WMCONamespace,
 		"-o=jsonpath={.items[*].metadata.name}").Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to list ConfigMaps: %w", err)
 	}
 	latestCM := latestWindowsServicesCMName(strings.Fields(cmNames))
 	if latestCM == "" {
-		return "", fmt.Errorf("no windows-services ConfigMap found in %s", wmcoNamespace)
+		return "", fmt.Errorf("no windows-services ConfigMap found in %s", WMCONamespace)
 	}
 	servicesData, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-		"configmap", latestCM, "-n", wmcoNamespace,
+		"configmap", latestCM, "-n", WMCONamespace,
 		"-o=jsonpath={.data.services}").Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to get services data from ConfigMap %s: %w", latestCM, err)
@@ -1094,11 +1098,11 @@ func waitWindowsNodeReady(oc *exutil.CLI, nodeName string, timeout time.Duration
 // runDebugNodePS runs a PowerShell command on a Windows node via oc debug node.
 // Suitable for host filesystem operations (e.g. Test-Path, Get-Content on C:\host\...) but
 // NOT for Windows service queries -- oc debug does not create a HostProcess container, so
-// Get-Service, sc.exe, etc. only see the container's SCM. Use runHostProcessPS for those.
+// Get-Service, sc.exe, etc. only see the container's SCM. Use RunHostProcessPS for those.
 func runDebugNodePS(oc *exutil.CLI, nodeName, image, psCommand string) (string, error) {
 	output, err := oc.AsAdmin().WithoutNamespace().Run("debug").Args(
 		"node/"+nodeName,
-		"-n", wmcoNamespace,
+		"-n", WMCONamespace,
 		"--image="+image,
 		"--", "pwsh", "-Command", psCommand).Output()
 	if err != nil {
@@ -1117,8 +1121,8 @@ func runDebugNodePS(oc *exutil.CLI, nodeName, image, psCommand string) (string, 
 	return strings.Join(cleaned, "\n"), nil
 }
 
-// createResourceFromString writes a YAML manifest to a temp file and applies it via oc apply.
-func createResourceFromString(oc *exutil.CLI, namespace, manifest string) error {
+// CreateResourceFromString writes a YAML manifest to a temp file and applies it via oc apply.
+func CreateResourceFromString(oc *exutil.CLI, namespace, manifest string) error {
 	tempFile, err := os.CreateTemp("", "manifest-*.yaml")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
@@ -1164,12 +1168,12 @@ func getRandomDNSLabel(length int) string {
 	return fmt.Sprintf("%x", buff)[:length]
 }
 
-// createProject creates the test namespace and sets privileged SCC. Tests use fixed namespace
+// CreateProject creates the test namespace and sets privileged SCC. Tests use fixed namespace
 // names, so a namespace that already exists belongs to an earlier attempt on the same cluster.
 // Reusing it silently makes reruns fail in confusing ways (stale workloads, deleted StorageClasses)
 // and a Terminating namespace cannot be written to at all, so both cases are reported explicitly
 // instead of being ignored. The test does not delete a namespace it does not own.
-func createProject(oc *exutil.CLI, namespace string) {
+func CreateProject(oc *exutil.CLI, namespace string) {
 	phase, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 		"namespace", namespace, "-o=jsonpath={.status.phase}").Output()
 	if err == nil {
@@ -1182,7 +1186,7 @@ func createProject(oc *exutil.CLI, namespace string) {
 			"namespace", namespace, "--wait=false").Output(); deleteErr != nil {
 			e2e.Failf("failed to delete the leftover namespace %s: %v", namespace, deleteErr)
 		}
-		o.Expect(waitForNamespaceDeleted(oc, namespace, 5*time.Minute)).To(o.BeTrue(),
+		o.Expect(WaitForNamespaceDeleted(oc, namespace, 5*time.Minute)).To(o.BeTrue(),
 			"namespace %s did not disappear and cannot be recreated by this test; check its finalizers", namespace)
 	}
 	oc.CreateSpecifiedNamespaceAsAdmin(namespace)
@@ -1190,14 +1194,14 @@ func createProject(oc *exutil.CLI, namespace string) {
 	o.Expect(err).NotTo(o.HaveOccurred())
 }
 
-// deleteProject deletes the given namespace.
-func deleteProject(oc *exutil.CLI, namespace string) {
+// DeleteProject deletes the given namespace.
+func DeleteProject(oc *exutil.CLI, namespace string) {
 	oc.DeleteSpecifiedNamespaceAsAdmin(namespace)
 }
 
-// windowsWebServerConfig configures the Windows web server manifest generated by
-// generateWindowsWebServerYAML. Zero values keep the plain web server workload.
-type windowsWebServerConfig struct {
+// WindowsWebServerConfig configures the Windows web server manifest generated by
+// GenerateWindowsWebServerYAML. Zero values keep the plain web server workload.
+type WindowsWebServerConfig struct {
 	Name             string
 	Namespace        string
 	Image            string
@@ -1217,10 +1221,10 @@ type windowsWebServerConfig struct {
 	MultilineCommand bool
 }
 
-// generateWindowsWebServerYAML returns a YAML manifest for a Windows web server Deployment
+// GenerateWindowsWebServerYAML returns a YAML manifest for a Windows web server Deployment
 // (and optionally a LoadBalancer Service). Used to deploy Windows workloads for connectivity,
 // scaling and storage tests.
-func generateWindowsWebServerYAML(cfg windowsWebServerConfig) string {
+func GenerateWindowsWebServerYAML(cfg WindowsWebServerConfig) string {
 	// A web server workload is single replica unless a test explicitly scales it.
 	if cfg.Replicas == 0 {
 		cfg.Replicas = 1
@@ -1423,11 +1427,11 @@ scheduling:
 `, name, buildID)
 }
 
-// workloadPodIP returns the pod IP of the workload running on the given node, failing
+// WorkloadPodIP returns the pod IP of the workload running on the given node, failing
 // the spec when no pod of the deployment is placed there. The nodeSelector pins the
 // workload to the node, so a missing placement is a scheduling failure, not a race.
-func workloadPodIP(oc *exutil.CLI, ctx context.Context, namespace, deploymentName, nodeName string) string {
-	if err := waitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute); err != nil {
+func WorkloadPodIP(oc *exutil.CLI, ctx context.Context, namespace, deploymentName, nodeName string) string {
+	if err := WaitForDeploymentReady(oc, deploymentName, namespace, 5*time.Minute); err != nil {
 		o.Expect(err).NotTo(o.HaveOccurred(), "the Windows workload did not become ready")
 	}
 	pods, err := oc.AdminKubeClient().CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + deploymentName})
@@ -1442,9 +1446,9 @@ func workloadPodIP(oc *exutil.CLI, ctx context.Context, namespace, deploymentNam
 	return podIP
 }
 
-// waitForDeploymentReady polls until all replicas of a Deployment are ready, or returns an error
+// WaitForDeploymentReady polls until all replicas of a Deployment are ready, or returns an error
 // on timeout, ImagePullBackOff, or CrashLoopBackOff. Logs diagnostic info on failure.
-func waitForDeploymentReady(oc *exutil.CLI, deploymentName, namespace string, timeout time.Duration) error {
+func WaitForDeploymentReady(oc *exutil.CLI, deploymentName, namespace string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return waitForDeploymentReadyWithContext(ctx, oc, deploymentName, namespace, timeout)
@@ -1543,8 +1547,8 @@ func waitForDeploymentReadyWithContext(ctx context.Context, oc *exutil.CLI, depl
 	return nil
 }
 
-// checkWorkloadCreated returns true if the Deployment has exactly the expected number of ready replicas.
-func checkWorkloadCreated(oc *exutil.CLI, name, namespace string, replicaCount int) bool {
+// CheckWorkloadCreated returns true if the Deployment has exactly the expected number of ready replicas.
+func CheckWorkloadCreated(oc *exutil.CLI, name, namespace string, replicaCount int) bool {
 	readyReplicas, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 		"deployment", name, "-n", namespace, "-o=jsonpath={.status.readyReplicas}",
 	).Output()
@@ -1570,9 +1574,9 @@ func checkWorkloadCreated(oc *exutil.CLI, name, namespace string, replicaCount i
 	return numberOfWorkloads == replicaCount
 }
 
-// scaleDeployment scales a Deployment to the given replica count and waits until the desired
+// ScaleDeployment scales a Deployment to the given replica count and waits until the desired
 // number of ready replicas is reached (up to 30 minutes).
-func scaleDeployment(oc *exutil.CLI, deploymentName string, replicas int, namespace string) error {
+func ScaleDeployment(oc *exutil.CLI, deploymentName string, replicas int, namespace string) error {
 	_, err := oc.AsAdmin().WithoutNamespace().Run("scale").
 		Args("--replicas="+strconv.Itoa(replicas), "deployment", deploymentName, "-n", namespace).Output()
 	if err != nil {
@@ -1580,7 +1584,7 @@ func scaleDeployment(oc *exutil.CLI, deploymentName string, replicas int, namesp
 	}
 
 	pollErr := wait.Poll(20*time.Second, 30*time.Minute, func() (bool, error) {
-		return checkWorkloadCreated(oc, deploymentName, namespace, replicas), nil
+		return CheckWorkloadCreated(oc, deploymentName, namespace, replicas), nil
 	})
 	if pollErr != nil {
 		return fmt.Errorf("deployment %s did not reach %d replicas within 30 minutes: %w", deploymentName, replicas, pollErr)
@@ -1590,9 +1594,9 @@ func scaleDeployment(oc *exutil.CLI, deploymentName string, replicas int, namesp
 }
 
 // getExternalIP polls for the LoadBalancer external IP (or hostname on AWS) assigned to a Service.
-func getExternalIP(iaasPlatform string, oc *exutil.CLI, deploymentName string, namespace string) (string, error) {
+func getExternalIP(platform string, oc *exutil.CLI, deploymentName string, namespace string) (string, error) {
 	var cmdArgs []string
-	if iaasPlatform == "azure" || iaasPlatform == "gcp" {
+	if platform == "azure" || platform == "gcp" {
 		cmdArgs = []string{"get", "service", deploymentName, "-o=jsonpath={.status.loadBalancer.ingress[0].ip}", "-n", namespace}
 	} else {
 		cmdArgs = []string{"get", "service", deploymentName, "-o=jsonpath={.status.loadBalancer.ingress[0].hostname}", "-n", namespace}
@@ -1607,7 +1611,7 @@ func getExternalIP(iaasPlatform string, oc *exutil.CLI, deploymentName string, n
 			return false, nil
 		}
 		extIP = output
-		e2e.Logf("%v ExternalIP is %v", iaasPlatform, extIP)
+		e2e.Logf("%v ExternalIP is %v", platform, extIP)
 		if extIP == "" {
 			e2e.Logf("External IP is empty, trying next round")
 			return false, nil
@@ -1717,8 +1721,8 @@ spec:
 `, name, name, name, replicas, name, name, image)
 }
 
-// getWorkloadsNames returns the pod names for all pods belonging to the given Deployment, sorted by host IP.
-func getWorkloadsNames(oc *exutil.CLI, deploymentName string, namespace string) ([]string, error) {
+// GetWorkloadsNames returns the pod names for all pods belonging to the given Deployment, sorted by host IP.
+func GetWorkloadsNames(oc *exutil.CLI, deploymentName string, namespace string) ([]string, error) {
 	workloads, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("pod", "--selector", "app="+deploymentName, "--sort-by=.status.hostIP", "-o=jsonpath={.items[*].metadata.name}", "-n", namespace).Output()
 	if err != nil {
 		return nil, err
@@ -1730,8 +1734,8 @@ func getWorkloadsNames(oc *exutil.CLI, deploymentName string, namespace string) 
 	return pods, nil
 }
 
-// getWorkloadsIP returns the pod IPs for all pods belonging to the given Deployment, sorted by host IP.
-func getWorkloadsIP(oc *exutil.CLI, deploymentName string, namespace string) ([]string, error) {
+// GetWorkloadsIP returns the pod IPs for all pods belonging to the given Deployment, sorted by host IP.
+func GetWorkloadsIP(oc *exutil.CLI, deploymentName string, namespace string) ([]string, error) {
 	workloads, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("pod", "--selector", "app="+deploymentName, "--sort-by=.status.hostIP", "-o=jsonpath={.items[*].status.podIP}", "-n", namespace).Output()
 	if err != nil {
 		return nil, err
@@ -1754,8 +1758,8 @@ func getWorkloadsHostIP(oc *exutil.CLI, deploymentName string, namespace string)
 	return strings.Fields(hostIPs), nil
 }
 
-// buildInvokeWebRequestCommand returns a PowerShell command that fetches a URL and decodes the response as UTF-8.
-func buildInvokeWebRequestCommand(url string) string {
+// BuildInvokeWebRequestCommand returns a PowerShell command that fetches a URL and decodes the response as UTF-8.
+func BuildInvokeWebRequestCommand(url string) string {
 	return fmt.Sprintf(
 		"$r = Invoke-WebRequest -Uri %s -UseBasicParsing -ErrorAction SilentlyContinue; "+
 			"if ($r.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($r.Content) } else { $r.Content }",
@@ -1779,10 +1783,10 @@ func runInBackground(ctx context.Context, cancel context.CancelFunc, check func(
 }
 
 // getLatestServicesCMName returns the name of the last windows-services-* ConfigMap found in the
-// WMCO namespace. The iteration order matches OTP's popItemFromList (last match wins).
+// WMCO namespace. The iteration order matches OTP's PopItemFromList (last match wins).
 func getLatestServicesCMName(oc *exutil.CLI) (string, error) {
 	cmNames, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-		"configmap", "-n", wmcoNamespace,
+		"configmap", "-n", WMCONamespace,
 		"-o=jsonpath={.items[*].metadata.name}").Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to list ConfigMaps: %w", err)
@@ -1794,7 +1798,7 @@ func getLatestServicesCMName(oc *exutil.CLI) (string, error) {
 		}
 	}
 	if latestCM == "" {
-		return "", fmt.Errorf("no windows-services ConfigMap found in %s", wmcoNamespace)
+		return "", fmt.Errorf("no windows-services ConfigMap found in %s", WMCONamespace)
 	}
 	return latestCM, nil
 }
@@ -1877,7 +1881,7 @@ data:
 // given node. Uses a HostProcess pod to query the host's Service Control Manager.
 func checkWindowsServiceRunning(oc *exutil.CLI, nodeName, image, serviceName string) (bool, error) {
 	cmd := fmt.Sprintf("Get-Service '%s' | Select-Object -ExpandProperty Status", serviceName)
-	output, err := runHostProcessPS(oc, nodeName, image, cmd)
+	output, err := RunHostProcessPS(oc, nodeName, image, cmd)
 	if err != nil {
 		return false, err
 	}
@@ -1888,7 +1892,7 @@ func checkWindowsServiceRunning(oc *exutil.CLI, nodeName, image, serviceName str
 // Uses a HostProcess pod to access the host's Service Control Manager.
 func getServiceBinPath(oc *exutil.CLI, nodeName, image, serviceName string) (string, error) {
 	cmd := fmt.Sprintf("Get-CimInstance -ClassName Win32_Service | Where-Object { $_.Name -eq '%s' } | Select-Object -ExpandProperty PathName", serviceName)
-	output, err := runHostProcessPS(oc, nodeName, image, cmd)
+	output, err := RunHostProcessPS(oc, nodeName, image, cmd)
 	if err != nil {
 		return "", err
 	}
@@ -1899,7 +1903,7 @@ func getServiceBinPath(oc *exutil.CLI, nodeName, image, serviceName string) (str
 // Uses a HostProcess pod to access the host's Service Control Manager.
 func setServiceBinPath(oc *exutil.CLI, nodeName, image, serviceName, binPath string) error {
 	cmd := fmt.Sprintf(`sc.exe config %s binPath= "%s"`, serviceName, binPath)
-	output, err := runHostProcessPS(oc, nodeName, image, cmd)
+	output, err := RunHostProcessPS(oc, nodeName, image, cmd)
 	if err != nil {
 		return fmt.Errorf("sc.exe config failed: %w (output: %s)", err, output)
 	}
@@ -1910,20 +1914,20 @@ func setServiceBinPath(oc *exutil.CLI, nodeName, image, serviceName, binPath str
 }
 func stopWindowsService(oc *exutil.CLI, nodeName, image, serviceName string) (string, error) {
 	cmd := fmt.Sprintf("Stop-Service '%s' -Force -ErrorAction SilentlyContinue; (Get-Service '%s').Status", serviceName, serviceName)
-	output, err := runHostProcessPS(oc, nodeName, image, cmd)
+	output, err := RunHostProcessPS(oc, nodeName, image, cmd)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(output), nil
 }
 
-// getAvailabilityZone returns the availability zone of the cluster's MachineSet or nodes.
-func getAvailabilityZone(oc *exutil.CLI) string {
+// GetAvailabilityZone returns the availability zone of the cluster's MachineSet or nodes.
+func GetAvailabilityZone(oc *exutil.CLI) string {
 	zone, err := getMachineSetZone(oc)
 	if err == nil && zone != "" {
 		return zone
 	}
-	for _, label := range []string{windowsNodeLabel, linuxNodeLabel} {
+	for _, label := range []string{windowsNodeLabel, LinuxNodeLabel} {
 		if z, err := getZoneFromNodes(oc, label); err == nil && z != "" {
 			return z
 		}
@@ -1933,7 +1937,7 @@ func getAvailabilityZone(oc *exutil.CLI) string {
 
 func getMachineSetZone(oc *exutil.CLI) (string, error) {
 	var zoneQuery string
-	if iaasPlatform == "gcp" {
+	if IaasPlatform == "gcp" {
 		zoneQuery = "-o=jsonpath={.items[0].spec.template.spec.providerSpec.value.zone}"
 	} else {
 		zoneQuery = "-o=jsonpath={.items[0].spec.template.spec.providerSpec.value.placement.availabilityZone}"
@@ -1947,18 +1951,18 @@ func getZoneFromNodes(oc *exutil.CLI, nodeLabel string) (string, error) {
 		"-o=jsonpath={.items[0].metadata.labels.topology\\.kubernetes\\.io/zone}").Output()
 }
 
-// getWindowsMachineSetName returns the name of the Windows MachineSet in the cluster.
+// GetWindowsMachineSetName returns the name of the Windows MachineSet in the cluster.
 // When looking for the default MachineSet, it queries the cluster directly to find
-// one containing "winworker" or the defaultWindowsMS keyword.
-func getWindowsMachineSetName(oc *exutil.CLI, name, platform, zone string) string {
-	if name == defaultWindowsMS {
+// one containing "winworker" or the DefaultWindowsMS keyword.
+func GetWindowsMachineSetName(oc *exutil.CLI, name, platform, zone string) string {
+	if name == DefaultWindowsMS {
 		machineSets, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 			"machinesets", "-n", mcoNamespace, "-o=jsonpath={.items[*].metadata.name}").Output()
 		o.Expect(err).NotTo(o.HaveOccurred())
 
 		// Try pattern matching first
 		for _, ms := range strings.Split(machineSets, " ") {
-			if strings.Contains(ms, "winworker") || strings.Contains(ms, defaultWindowsMS) || strings.HasSuffix(ms, "-wm") {
+			if strings.Contains(ms, "winworker") || strings.Contains(ms, DefaultWindowsMS) || strings.HasSuffix(ms, "-wm") {
 				return ms
 			}
 		}
@@ -1980,7 +1984,7 @@ func getWindowsMachineSetName(oc *exutil.CLI, name, platform, zone string) strin
 
 		// Final fallback: Get MachineSet from Windows node's Machine annotation
 		// This handles cases where MachineSet naming is non-standard
-		winHostNames := getWindowsHostNames(oc)
+		winHostNames := GetWindowsHostNames(oc)
 		if len(winHostNames) > 0 {
 			machineAnnotation, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 				"node", winHostNames[0], "-o=jsonpath={.metadata.annotations.machine\\.openshift\\.io/machine}").Output()
@@ -2383,7 +2387,7 @@ func dumpSecondaryMachineSetDiagnostics(oc *exutil.CLI, machineSetName string) {
 	logTruncated("Machines of "+machineSetName, machines, 12000)
 
 	logs, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args(
-		"deploy/windows-machine-config-operator", "-n", wmcoNamespace,
+		"deploy/windows-machine-config-operator", "-n", WMCONamespace,
 		"--since=90m", "--tail=-1").Output()
 	if err != nil {
 		e2e.Logf("Could not read the operator log: %v", err)
@@ -2476,7 +2480,7 @@ func awsSecondaryWindowsImage(oc *exutil.CLI, platform string) (string, bool) {
 	region = strings.TrimSpace(region)
 
 	targetVersion := ""
-	for _, node := range getWindowsHostNames(oc) {
+	for _, node := range GetWindowsHostNames(oc) {
 		build, err := getWindowsBuildID(oc, node)
 		if err != nil {
 			continue
@@ -2566,7 +2570,7 @@ func createWindowsMachineSetWithImage(oc *exutil.CLI, platform, name, imageID st
 				"-o=jsonpath={.items[0].spec.providerSpec.value.placement.region}").Output()
 			o.Expect(err).NotTo(o.HaveOccurred(), "Could not fetch the AWS region from the existing MachineSet")
 		}
-		zone := getAvailabilityZone(oc)
+		zone := GetAvailabilityZone(oc)
 		subnetID, subnetErr := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 			"machinesets.machine.openshift.io", "-n", mcoNamespace,
 			"-o=jsonpath={.items[0].spec.template.spec.providerSpec.value.subnet.id}").Output()
@@ -2574,7 +2578,7 @@ func createWindowsMachineSetWithImage(oc *exutil.CLI, platform, name, imageID st
 		// manifest keeps that filter. A failed read is different and must not turn into a manifest
 		// that silently provisions into the default subnet.
 		o.Expect(subnetErr).NotTo(o.HaveOccurred(), "Could not fetch the AWS subnet from the existing MachineSet")
-		machineSetName = getWindowsMachineSetName(oc, name, platform, zone)
+		machineSetName = GetWindowsMachineSetName(oc, name, platform, zone)
 		// Reuse the primary MachineSet's instance type: the secondary AMI has to boot on the
 		// same instance type that is known to work in this account and region.
 		instanceType := awsPrimaryMachineSetInstanceType(oc)
@@ -2592,7 +2596,7 @@ func createWindowsMachineSetWithImage(oc *exutil.CLI, platform, name, imageID st
 		e2e.Failf("Platform %s does not support multiple Windows OS variants", platform)
 	}
 
-	o.Expect(createResourceFromString(oc, mcoNamespace, manifest)).NotTo(o.HaveOccurred(),
+	o.Expect(CreateResourceFromString(oc, mcoNamespace, manifest)).NotTo(o.HaveOccurred(),
 		"Failed to create Windows MachineSet %s", machineSetName)
 	return machineSetName
 }
@@ -2605,7 +2609,7 @@ func azureSecondaryWindowsImage(oc *exutil.CLI, platform string) (string, bool) 
 	if platform != "azure" {
 		return "", false
 	}
-	for _, node := range getWindowsHostNames(oc) {
+	for _, node := range GetWindowsHostNames(oc) {
 		build, err := getWindowsBuildID(oc, node)
 		if err != nil {
 			continue
@@ -2629,10 +2633,10 @@ func azureSKUForOtherBuild(currentBuild string) (string, bool) {
 	return "", false
 }
 
-// getMachineSetReplicas returns the desired replica count of the given MachineSet. Tests that scale
+// GetMachineSetReplicas returns the desired replica count of the given MachineSet. Tests that scale
 // a MachineSet must capture this before scaling so cleanup restores the cluster's original size
 // instead of assuming a fixed count.
-func getMachineSetReplicas(oc *exutil.CLI, machineSetName string) (int, error) {
+func GetMachineSetReplicas(oc *exutil.CLI, machineSetName string) (int, error) {
 	replicas, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 		"machinesets.machine.openshift.io", machineSetName, "-n", mcoNamespace,
 		"-o=jsonpath={.spec.replicas}").Output()
@@ -2647,8 +2651,8 @@ func getMachineSetReplicas(oc *exutil.CLI, machineSetName string) (int, error) {
 	return count, nil
 }
 
-// scaleWindowsMachineSet scales the Windows MachineSet to the specified replica count.
-func scaleWindowsMachineSet(oc *exutil.CLI, machineSetName string, deadTime, replicas int, skipWait bool) {
+// ScaleWindowsMachineSet scales the Windows MachineSet to the specified replica count.
+func ScaleWindowsMachineSet(oc *exutil.CLI, machineSetName string, deadTime, replicas int, skipWait bool) {
 	err := oc.AsAdmin().WithoutNamespace().Run("scale").Args(
 		"--replicas="+strconv.Itoa(replicas),
 		"machinesets.machine.openshift.io", machineSetName,
@@ -2946,25 +2950,25 @@ func getAPIServerTLSConfigurationWithContext(ctx context.Context, oc *exutil.CLI
 	return profile, adherence, nil
 }
 
-func tlsProfileType(profile string) string {
+func TLSProfileType(profile string) string {
 	if profile == "" {
 		return "Intermediate"
 	}
 	return gjson.Parse(profile).Get("type").String()
 }
 
-// ensureTLSProfileDiffersFromTarget changes a target profile to Intermediate
+// EnsureTLSProfileDiffersFromTarget changes a target profile to Intermediate
 // first when necessary, ensuring the next target patch triggers the watcher.
-func ensureTLSProfileDiffersFromTarget(oc *exutil.CLI, targetType string) error {
+func EnsureTLSProfileDiffersFromTarget(oc *exutil.CLI, targetType string) error {
 	profile, _, err := getAPIServerTLSConfiguration(oc)
 	if err != nil {
 		return err
 	}
-	if tlsProfileType(profile) != targetType {
+	if TLSProfileType(profile) != targetType {
 		return nil
 	}
 
-	baseline := getWMCORestartState(oc)
+	baseline := GetWMCORestartState(oc)
 	if baseline == "" {
 		return fmt.Errorf("could not capture WMCO restart state before setting alternate Intermediate profile")
 	}
@@ -2972,14 +2976,14 @@ func ensureTLSProfileDiffersFromTarget(oc *exutil.CLI, targetType string) error 
 		"-p", `{"spec":{"tlsSecurityProfile":{"type":"Intermediate","intermediate":{}}}}`).Execute(); err != nil {
 		return fmt.Errorf("failed to set alternate Intermediate TLS profile: %w", err)
 	}
-	restarted, err := checkWMCORestarted(oc, baseline)
+	restarted, err := CheckWMCORestarted(oc, baseline)
 	if err != nil {
 		return err
 	}
 	if !restarted {
 		return fmt.Errorf("WMCO did not restart after setting alternate Intermediate TLS profile")
 	}
-	return waitForDeploymentReady(oc, wmcoDeploymentName, wmcoNamespace, 5*time.Minute)
+	return WaitForDeploymentReady(oc, WMCODeploymentName, WMCONamespace, 5*time.Minute)
 }
 
 type tlsRecoveryWaitOperations struct {
@@ -3073,7 +3077,7 @@ func waitForTLSRecoveryAfterRestore(ctx context.Context, deadline time.Time, win
 	return joinTLSRestorationErrors(phaseErr, stabilityErr)
 }
 
-func restoreAPIServerTLSAndWait(oc *exutil.CLI, origAdherence, origTLSProfile string, windowsNodeCount int) error {
+func RestoreAPIServerTLSAndWait(oc *exutil.CLI, origAdherence, origTLSProfile string, windowsNodeCount int) error {
 	deadline := time.Now().Add(tlsRestorationTimeout)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
@@ -3094,7 +3098,7 @@ func restoreAPIServerTLSAndWait(oc *exutil.CLI, origAdherence, origTLSProfile st
 			return checkWMCORestartedWithinContext(ctx, oc, baseline, timeout)
 		},
 		waitForDeployment: func(ctx context.Context, timeout time.Duration) error {
-			return waitForDeploymentReadyWithContext(ctx, oc, wmcoDeploymentName, wmcoNamespace, timeout)
+			return waitForDeploymentReadyWithContext(ctx, oc, WMCODeploymentName, WMCONamespace, timeout)
 		},
 		waitForWindowsNodes: func(ctx context.Context, _ time.Duration) error {
 			return pollWindowsNodesReadyWithContext(ctx, oc, windowsNodeCount)
@@ -3206,10 +3210,10 @@ func isRetryableTLSRestorationError(err error) bool {
 	return isTransientTLSRecoveryError(err)
 }
 
-// createTLSCheckerPod creates a temporary Linux pod for running openssl commands
+// CreateTLSCheckerPod creates a temporary Linux pod for running openssl commands
 // and waits for it to reach Running state. Uses the cluster-local tools image
 // from the OpenShift payload to support disconnected environments.
-func createTLSCheckerPod(oc *exutil.CLI) string {
+func CreateTLSCheckerPod(oc *exutil.CLI) string {
 	// Pod names must comply with RFC 1123. Use a lowercase hexadecimal suffix
 	// so the generated name contains only valid characters.
 	podName := "tls-checker-" + getRandomDNSLabel(5)
@@ -3230,14 +3234,14 @@ spec:
   - name: checker
     image: %s
     command: ["sleep", "1800"]
-  restartPolicy: Never`, podName, wmcoNamespace, toolsImage)
+  restartPolicy: Never`, podName, WMCONamespace, toolsImage)
 
-	err = createResourceFromString(oc, wmcoNamespace, manifest)
+	err = CreateResourceFromString(oc, WMCONamespace, manifest)
 	o.Expect(err).NotTo(o.HaveOccurred(), "failed to create TLS checker pod")
 
 	pollErr := wait.Poll(5*time.Second, 120*time.Second, func() (bool, error) {
 		phase, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-			"pod", podName, "-n", wmcoNamespace,
+			"pod", podName, "-n", WMCONamespace,
 			"-o=jsonpath={.status.phase}").Output()
 		if err != nil {
 			return false, nil
@@ -3248,48 +3252,48 @@ spec:
 	return podName
 }
 
-// deleteTLSCheckerPod deletes the TLS checker pod.
-func deleteTLSCheckerPod(oc *exutil.CLI, podName string) {
+// DeleteTLSCheckerPod deletes the TLS checker pod.
+func DeleteTLSCheckerPod(oc *exutil.CLI, podName string) {
 	err := oc.AsAdmin().WithoutNamespace().Run("delete").Args(
-		"pod", podName, "-n", wmcoNamespace,
+		"pod", podName, "-n", WMCONamespace,
 		"--grace-period=0", "--force", "--ignore-not-found").Execute()
 	if err != nil {
 		e2e.Logf("Warning: failed to delete TLS checker pod %s: %v", podName, err)
 	}
 }
 
-// runTLSCheck runs openssl s_client from the checker pod against the given host:port.
+// RunTLSCheck runs openssl s_client from the checker pod against the given host:port.
 // tlsFlag can be "-tls1_2", "-tls1_3", or empty for default negotiation.
-func runTLSCheck(ctx context.Context, oc *exutil.CLI, checkerPod, host, port, tlsFlag string) (string, error) {
+func RunTLSCheck(ctx context.Context, oc *exutil.CLI, checkerPod, host, port, tlsFlag string) (string, error) {
 	tlsArg := ""
 	if tlsFlag != "" {
 		tlsArg = " " + tlsFlag
 	}
 	cmd := fmt.Sprintf("echo | openssl s_client -connect %s%s 2>&1 || true", net.JoinHostPort(host, port), tlsArg)
 	return cliOutputWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("exec").Args(
-		"-n", wmcoNamespace, "pod/"+checkerPod, "--", "bash", "-c", cmd))
+		"-n", WMCONamespace, "pod/"+checkerPod, "--", "bash", "-c", cmd))
 }
 
-func readyWMCOTLSEndpoint(ctx context.Context, oc *exutil.CLI, checkerPod string) (string, error) {
+func ReadyWMCOTLSEndpoint(ctx context.Context, oc *exutil.CLI, checkerPod string) (string, error) {
 	readyCtx, cancel := context.WithTimeout(ctx, tlsEndpointReadyTimeout)
 	defer cancel()
 	return waitForWMCOTLSEndpoint(readyCtx, 5*time.Second, func(ctx context.Context) (string, error) {
 		output, err := cliOutputWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("get").Args(
-			"pod", "-n", wmcoNamespace, "--selector", "name="+wmcoDeploymentName, "-o=json"))
+			"pod", "-n", WMCONamespace, "--selector", "name="+WMCODeploymentName, "-o=json"))
 		if err != nil {
 			return "", err
 		}
 		return readyWMCOPodIP(output)
 	}, func(ctx context.Context, address string) (string, error) {
-		return runTLSCheck(ctx, oc, checkerPod, address, "9182", "-tls1_2")
+		return RunTLSCheck(ctx, oc, checkerPod, address, "9182", "-tls1_2")
 	})
 }
 
-// extractPrivateKeyToFile reads the cloud-private-key secret and writes it to a temp file.
+// ExtractPrivateKeyToFile reads the cloud-private-key secret and writes it to a temp file.
 // Returns the file path. Caller is responsible for cleanup.
-func extractPrivateKeyToFile(oc *exutil.CLI) string {
+func ExtractPrivateKeyToFile(oc *exutil.CLI) string {
 	encodedKey, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-		"secret", "cloud-private-key", "-n", wmcoNamespace,
+		"secret", "cloud-private-key", "-n", WMCONamespace,
 		"-o=jsonpath={.data.private-key\\.pem}").Output()
 	o.Expect(err).NotTo(o.HaveOccurred(), "Failed to get cloud-private-key secret")
 	o.Expect(encodedKey).NotTo(o.BeEmpty(), "cloud-private-key has no private-key.pem data")
@@ -3311,7 +3315,7 @@ func extractPrivateKeyToFile(oc *exutil.CLI) string {
 // generateTestPrivateKey generates an RSA private key and writes it to a temporary PEM file.
 // Returns the file path. Caller is responsible for cleanup.
 func generateTestPrivateKey() (string, error) {
-	privateKeyPEM, err := newRSAPrivateKeyPEM()
+	privateKeyPEM, err := NewRSAPrivateKeyPEM()
 	if err != nil {
 		return "", err
 	}
@@ -3360,7 +3364,7 @@ func publicKeyHashFromPrivateKey(privateKeyPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read private key: %w", err)
 	}
-	return publicKeyHashFromPrivateKeyBytes(privateKey)
+	return PublicKeyHashFromPrivateKeyBytes(privateKey)
 }
 
 // getNodeNamesFromMachineSet is an error-aware form of Origin's MachineSet helper for use in a poll.
@@ -3418,7 +3422,7 @@ func targetNodesReadyWithKeyHash(ctx context.Context, nodeClient corev1client.No
 }
 
 func nodeReadyWithKeyHash(node *corev1.Node, expectedHash string) bool {
-	if node == nil || expectedHash == "" || node.Annotations[pubKeyHashAnno] != expectedHash {
+	if node == nil || expectedHash == "" || node.Annotations[PubKeyHashAnno] != expectedHash {
 		return false
 	}
 	for _, condition := range node.Status.Conditions {
@@ -3517,7 +3521,7 @@ func pendingBootstrapCSRs(csrJSON string, since time.Time) []string {
 	return pending
 }
 
-func getServiceClusterIP(oc *exutil.CLI, serviceName, namespace string) (string, error) {
+func GetServiceClusterIP(oc *exutil.CLI, serviceName, namespace string) (string, error) {
 	return oc.AsAdmin().WithoutNamespace().Run("get").Args(
 		"service", serviceName, "-o=jsonpath={.spec.clusterIP}", "-n", namespace).Output()
 }
@@ -3573,25 +3577,25 @@ spec:
 }
 
 const (
-	wicdConfigMap    = "windows-services"
-	trustedCACM      = "trusted-ca"
-	proxyCAConfigMap = "trusted-ca"
-	windowsWorkloads = "win-webserver"
+	WICDConfigMap    = "windows-services"
+	TrustedCACM      = "trusted-ca"
+	ProxyCAConfigMap = "trusted-ca"
+	WindowsWorkloads = "win-webserver"
 	defaultNamespace = "winc-test"
 
 	// wincTestCM carries optional CI inputs that are not part of a plain WMCO cluster,
 	// such as the images used by the multi-OS and disconnected tests. Tests that need
 	// these inputs skip when the ConfigMap or key is missing.
 	wincTestCM = "winc-test-config"
-	// marketplaceNamespace is the only namespace OLM serves to Subscriptions in other namespaces.
-	marketplaceNamespace = "openshift-marketplace"
+	// MarketplaceNamespace is the only namespace OLM serves to Subscriptions in other namespaces.
+	MarketplaceNamespace = "openshift-marketplace"
 	// machineApproverNamespace and machineApproverDeployment locate the component that approves
 	// bootstrap CSRs for machine-backed Windows nodes.
 	machineApproverNamespace  = "openshift-cluster-machine-approver"
 	machineApproverDeployment = "machine-approver"
-	// reinstallCatalogSource is the CatalogSource the namespace reinstall test creates locally
+	// ReinstallCatalogSource is the CatalogSource the namespace reinstall test creates locally
 	// when the CI catalog is namespace scoped.
-	reinstallCatalogSource            = "wmco-catalog"
+	ReinstallCatalogSource            = "wmco-catalog"
 	primaryDisconnectedImageKey       = "primary_windows_container_disconnected_image"
 	secondaryWindowsImageKey          = "secondary_windows_image"
 	secondaryWindowsContainerImageKey = "secondary_windows_container_image"
@@ -3603,7 +3607,7 @@ type ConfigMapPayload struct {
 	} `json:"data"`
 }
 
-func getPayloadMap(payload string) map[string]interface{} {
+func GetPayloadMap(payload string) map[string]interface{} {
 	var m map[string]interface{}
 	json.Unmarshal([]byte(payload), &m)
 	return m
@@ -3612,13 +3616,13 @@ func getPayloadMap(payload string) map[string]interface{} {
 func waitForWICDConfigMapUpdate(oc *exutil.CLI, windowsServicesCM string, expectedValues map[string]interface{}) map[string]interface{} {
 	var wicdProxies map[string]interface{}
 	pollErr := wait.Poll(10*time.Second, 5*time.Minute, func() (bool, error) {
-		wicdPayload, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("cm", windowsServicesCM, "-n", wmcoNamespace, "-o=jsonpath={.data.environmentVars}").Output()
+		wicdPayload, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("cm", windowsServicesCM, "-n", WMCONamespace, "-o=jsonpath={.data.environmentVars}").Output()
 		if err != nil || wicdPayload == "" {
 			e2e.Logf("Waiting for WICD ConfigMap update: %v", err)
 			return false, nil
 		}
-		wicdProxies = getPayloadMap(wicdPayload)
-		if compareMaps(expectedValues, wicdProxies) {
+		wicdProxies = GetPayloadMap(wicdPayload)
+		if CompareMaps(expectedValues, wicdProxies) {
 			e2e.Logf("WICD ConfigMap updated with expected values")
 			return true, nil
 		}
@@ -3629,9 +3633,9 @@ func waitForWICDConfigMapUpdate(oc *exutil.CLI, windowsServicesCM string, expect
 	return wicdProxies
 }
 
-func waitForWICDConfigMapContains(oc *exutil.CLI, windowsServicesCM string, key string, substring string) {
+func WaitForWICDConfigMapContains(oc *exutil.CLI, windowsServicesCM string, key string, substring string) {
 	pollErr := wait.Poll(10*time.Second, 5*time.Minute, func() (bool, error) {
-		jsonOutput, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("cm", windowsServicesCM, "-ojsonpath={.data.environmentVars}", "-n", wmcoNamespace).Output()
+		jsonOutput, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("cm", windowsServicesCM, "-ojsonpath={.data.environmentVars}", "-n", WMCONamespace).Output()
 		if err != nil {
 			e2e.Logf("Waiting for WICD ConfigMap: %v", err)
 			return false, nil
@@ -3647,7 +3651,7 @@ func waitForWICDConfigMapContains(oc *exutil.CLI, windowsServicesCM string, key 
 	compat_otp.AssertWaitPollNoErr(pollErr, fmt.Sprintf("WICD ConfigMap %s did not contain %s within 5 minutes", key, substring))
 }
 
-func getWindowsNodeNames(oc *exutil.CLI) []string {
+func GetWindowsNodeNames(oc *exutil.CLI) []string {
 	output, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
 		"nodes", "-l", windowsNodeLabel, "-o=jsonpath={.items[*].metadata.name}").Output()
 	o.Expect(err).NotTo(o.HaveOccurred())
@@ -3736,8 +3740,8 @@ func selectReadyWMCOPod(podJSON string, requireIP bool) (string, string, error) 
 
 func fetchReadyWMCOManagerLogs(oc *exutil.CLI) (string, error) {
 	podJSON, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(
-		"pods", "--selector", "name="+wmcoDeploymentName,
-		"--field-selector=status.phase=Running", "-o=json", "-n", wmcoNamespace,
+		"pods", "--selector", "name="+WMCODeploymentName,
+		"--field-selector=status.phase=Running", "-o=json", "-n", WMCONamespace,
 		"--request-timeout=10s").Output()
 	if err != nil {
 		return "", fmt.Errorf("listing WMCO pods: %w", err)
@@ -3747,7 +3751,7 @@ func fetchReadyWMCOManagerLogs(oc *exutil.CLI) (string, error) {
 		return "", err
 	}
 	logs, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args(
-		podName, "-c", "manager", "-n", wmcoNamespace, "--request-timeout=10s").Output()
+		podName, "-c", "manager", "-n", WMCONamespace, "--request-timeout=10s").Output()
 	if err != nil {
 		if isExpectedPodLogNotFound(err, podName) {
 			return "", fmt.Errorf("%w: %v", errWMCOPodDisappeared, err)
@@ -3775,24 +3779,24 @@ func isExpectedPodLogNotFound(err error, expectedPodName string) bool {
 
 type wmcoLogFetch func() (string, error)
 
-func waitForWMCOManagerTLSLogs(oc *exutil.CLI, expectedTLSVersion string, timeout time.Duration) error {
+func WaitForWMCOManagerTLSLogs(oc *exutil.CLI, expectedTLSVersion string, timeout time.Duration) error {
 	_, err := pollForWMCOManagerTLSLogs(5*time.Second, timeout, expectedTLSVersion, func() (string, error) {
 		return fetchReadyWMCOManagerLogs(oc)
 	})
 	return err
 }
 
-// getWMCORestartState returns state that changes when either the WMCO pod is
+// GetWMCORestartState returns state that changes when either the WMCO pod is
 // recreated or its manager container is restarted in place.
-func getWMCORestartState(oc *exutil.CLI) string {
+func GetWMCORestartState(oc *exutil.CLI) string {
 	state, _ := getWMCORestartStateWithContext(context.Background(), oc)
 	return state
 }
 
 func getWMCORestartStateWithContext(ctx context.Context, oc *exutil.CLI) (string, error) {
 	podJSON, err := cliOutputWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("get").Args(
-		"pod", "--selector", "name="+wmcoDeploymentName,
-		"--field-selector=status.phase=Running", "-o=json", "-n", wmcoNamespace))
+		"pod", "--selector", "name="+WMCODeploymentName,
+		"--field-selector=status.phase=Running", "-o=json", "-n", WMCONamespace))
 	if err != nil {
 		return "", fmt.Errorf("querying WMCO restart state: %w", err)
 	}
@@ -3819,9 +3823,9 @@ func getWMCORestartStateWithContext(ctx context.Context, oc *exutil.CLI) (string
 		manager.Get("containerID").String()), nil
 }
 
-// checkWMCORestarted polls until the WMCO pod is recreated or its manager
+// CheckWMCORestarted polls until the WMCO pod is recreated or its manager
 // container is restarted in place.
-func checkWMCORestarted(oc *exutil.CLI, initialRestartState string) (bool, error) {
+func CheckWMCORestarted(oc *exutil.CLI, initialRestartState string) (bool, error) {
 	return checkWMCORestartedWithin(oc, initialRestartState, tlsRecoveryRestartTimeout)
 }
 
@@ -3831,7 +3835,7 @@ func checkWMCORestartedWithin(oc *exutil.CLI, initialRestartState string, timeou
 	return checkWMCORestartedWithinContext(ctx, oc, initialRestartState, timeout)
 }
 
-func popItemFromList(oc *exutil.CLI, value string, keywordSearch string, namespace string) (string, error) {
+func PopItemFromList(oc *exutil.CLI, value string, keywordSearch string, namespace string) (string, error) {
 	rawList, err := oc.AsAdmin().WithoutNamespace().Run("get").Args(value, "-n", namespace, "-o=jsonpath={.items[*].metadata.name}").Output()
 	if err != nil {
 		return "", err
@@ -3844,9 +3848,9 @@ func popItemFromList(oc *exutil.CLI, value string, keywordSearch string, namespa
 	return "", nil
 }
 
-func waitForCM(oc *exutil.CLI, cmName string, cmType string, namespace string) {
+func WaitForCM(oc *exutil.CLI, cmName string, cmType string, namespace string) {
 	pollErr := wait.Poll(10*time.Second, 600*time.Second, func() (bool, error) {
-		windowsCM, err := popItemFromList(oc, "configmap", cmType, namespace)
+		windowsCM, err := PopItemFromList(oc, "configmap", cmType, namespace)
 		if err != nil || windowsCM == "" {
 			return false, nil
 		}
@@ -3857,19 +3861,19 @@ func waitForCM(oc *exutil.CLI, cmName string, cmType string, namespace string) {
 	}
 }
 
-func deleteResource(oc *exutil.CLI, resourceType string, resourceName string, namespace string) {
+func DeleteResource(oc *exutil.CLI, resourceType string, resourceName string, namespace string) {
 	err := oc.AsAdmin().WithoutNamespace().Run("delete").Args(resourceType, resourceName, "-n", namespace).Execute()
 	o.Expect(err).NotTo(o.HaveOccurred())
 }
 
-func checkUserCertificatesOnNodes(oc *exutil.CLI, commonName string, expectedCount int) {
-	winNodes := getWindowsNodeNames(oc)
+func CheckUserCertificatesOnNodes(oc *exutil.CLI, commonName string, expectedCount int) {
+	winNodes := GetWindowsNodeNames(oc)
 	for _, nodeName := range winNodes {
 		e2e.Logf("Waiting for %d user certificate(s) with CN '%s' on node %s", expectedCount, commonName, nodeName)
 		cmd := fmt.Sprintf("(Get-ChildItem -Path Cert:\\LocalMachine\\Root | Where-Object {$_.Subject -eq '%s'}).Count", commonName)
 
 		pollErr := wait.Poll(10*time.Second, 10*time.Minute, func() (bool, error) {
-			msg, err := runHostProcessPS(oc, nodeName, windowsDebugImage, cmd)
+			msg, err := RunHostProcessPS(oc, nodeName, WindowsDebugImage, cmd)
 			if err != nil {
 				e2e.Logf("Error checking certificates on node %s: %v", nodeName, err)
 				return false, nil
@@ -3892,7 +3896,7 @@ func checkUserCertificatesOnNodes(oc *exutil.CLI, commonName string, expectedCou
 	}
 }
 
-func getConfigMapData(oc *exutil.CLI, cm string, dataKey string, namespace string) string {
+func GetConfigMapData(oc *exutil.CLI, cm string, dataKey string, namespace string) string {
 	dataValue, err := oc.AsAdmin().WithoutNamespace().Run("get").
 		Args("configmap", cm, "-o=jsonpath={.data."+dataKey+"}", "-n", namespace).Output()
 	o.Expect(err).NotTo(o.HaveOccurred(), "failed to get cm %v data key %v", cm, dataKey)
@@ -3911,9 +3915,9 @@ func getConfigMapDataIfPresent(oc *exutil.CLI, cm string, dataKey string, namesp
 	return value, value != ""
 }
 
-// waitForNamespaceDeleted waits for a namespace to disappear. Cleanup that must follow workload
+// WaitForNamespaceDeleted waits for a namespace to disappear. Cleanup that must follow workload
 // removal, such as uninstalling a CSI node driver, uses this so it does not race the pods.
-func waitForNamespaceDeleted(oc *exutil.CLI, namespace string, timeout time.Duration) bool {
+func WaitForNamespaceDeleted(oc *exutil.CLI, namespace string, timeout time.Duration) bool {
 	pollErr := wait.Poll(5*time.Second, timeout, func() (bool, error) {
 		_, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("namespace", namespace).Output()
 		if err != nil && strings.Contains(err.Error(), "NotFound") {
@@ -3973,7 +3977,7 @@ func windowsImagesMirrored(mirrorSetsJSON string) bool {
 	return false
 }
 
-func removeOuterQuotes(s string) string {
+func RemoveOuterQuotes(s string) string {
 	if len(s) >= 2 {
 		if c := s[len(s)-1]; s[0] == c && (c == '"' || c == '\'') {
 			return s[1 : len(s)-1]
@@ -3982,7 +3986,7 @@ func removeOuterQuotes(s string) string {
 	return s
 }
 
-func configureCertificateToJSONPatch(oc *exutil.CLI, payload, configmap, namespace string) {
+func ConfigureCertificateToJSONPatch(oc *exutil.CLI, payload, configmap, namespace string) {
 	// Collapse the blank line introduced when appending a certificate to the existing bundle
 	payload = strings.Replace(payload, "\n\n", "\n", 1)
 	// Marshal the payload so the PEM line breaks are escaped as \n and survive the patch.
@@ -4016,10 +4020,10 @@ func extractStatusCode(output string) int {
 	return 0
 }
 
-func testTraffic(oc *exutil.CLI, testURL string, winNodes []string) {
+func TestTraffic(oc *exutil.CLI, testURL string, winNodes []string) {
 	command := fmt.Sprintf("cmd.exe /c curl -vsIL %v", testURL)
 	for _, nodeName := range winNodes {
-		output, err := runHostProcessPS(oc, nodeName, windowsDebugImage, command)
+		output, err := RunHostProcessPS(oc, nodeName, WindowsDebugImage, command)
 		o.Expect(err).NotTo(o.HaveOccurred(), "failed to execute curl on %v", nodeName)
 		statusCode := extractStatusCode(output)
 		o.Expect(statusCode).To(o.Equal(200), "expected status code 200 on %v from %v, but got %d", testURL, nodeName, statusCode)
@@ -4076,4 +4080,96 @@ spec:
     apiVersion: machine.openshift.io/v1beta1
     kind: MachineSet
     name: %s`, machineSetName, mcoNamespace, minReplicas, maxReplicas, machineSetName)
+}
+
+// NewRSAPrivateKeyPEM returns a PEM-encoded 2048-bit RSA key in the format WMCO accepts.
+func NewRSAPrivateKeyPEM() ([]byte, error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, fmt.Errorf("generate RSA private key: %w", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), nil
+}
+
+// AuthorizedKeyFromPrivateKey returns the single-line authorized_keys entry for a private key.
+func AuthorizedKeyFromPrivateKey(privateKey []byte) (string, error) {
+	signer, err := ssh.ParsePrivateKey(privateKey)
+	if err != nil {
+		return "", fmt.Errorf("parse private key: %w", err)
+	}
+	return strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(signer.PublicKey())), "\n"), nil
+}
+
+// PublicKeyHashFromPrivateKeyBytes returns the value WMCO places in the public key hash node annotation.
+func PublicKeyHashFromPrivateKeyBytes(privateKey []byte) (string, error) {
+	authorizedKey, err := AuthorizedKeyFromPrivateKey(privateKey)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(authorizedKey))), nil
+}
+
+// proxyCredentialsRegexp matches userinfo in an HTTP or HTTPS proxy URL. The
+// username and password cannot contain URL delimiters or whitespace, while the
+// password may contain '@'.
+var proxyCredentialsRegexp = regexp.MustCompile(`(https?://)([^:/?#\s@]+):([^/?#\s]+)@`)
+
+// compileEnvVars normalizes PowerShell output into a single comparable value.
+func compileEnvVars(pwshOutput string) string {
+	var valueLines []string
+	var value string
+	lines := strings.Split(pwshOutput, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) == 2 {
+			valueLine := strings.TrimSpace(strings.TrimPrefix(parts[1], "Value:"))
+			valueLines = []string{valueLine}
+		} else if line != "" {
+			valueLines = append(valueLines, line)
+		}
+		if len(valueLines) > 0 {
+			value = strings.Join(valueLines, "")
+		}
+	}
+	return value
+}
+
+// CompareMaps compares proxy values while redacting credentials in mismatch logs.
+func CompareMaps(map1, map2 map[string]interface{}) bool {
+	if len(map1) != len(map2) {
+		return false
+	}
+	for key := range map1 {
+		expectedRaw := fmt.Sprint(map1[key])
+		actualRaw := fmt.Sprint(map2[key])
+		val1 := compileEnvVars(expectedRaw)
+		val2 := compileEnvVars(actualRaw)
+		value := strings.ReplaceAll(val2, ";", ",")
+		if val1 != value {
+			e2e.Logf("Proxy variable %s values differ: expected=%s actual=%s",
+				key, RedactProxyURL(expectedRaw), RedactProxyURL(actualRaw))
+			return false
+		}
+	}
+	return true
+}
+
+// RedactProxyURL redacts credentials from a proxy URL without changing surrounding text.
+func RedactProxyURL(proxyURL string) string {
+	if proxyURL == "" {
+		return ""
+	}
+	return proxyCredentialsRegexp.ReplaceAllString(proxyURL, "${1}***:***@")
+}
+
+// DeleteResourceAndWait deletes a resource and ignores a resource that is already gone.
+// An empty namespace targets a cluster scoped resource.
+func DeleteResourceAndWait(oc *exutil.CLI, resourceType, name, namespace string) error {
+	args := []string{resourceType, name, "--ignore-not-found", "--wait=true"}
+	if namespace != "" {
+		args = append(args, "-n", namespace)
+	}
+	_, err := oc.AsAdmin().WithoutNamespace().Run("delete").Args(args...).Output()
+	return err
 }

@@ -1,4 +1,4 @@
-package winc
+package byoh
 
 import (
 	"context"
@@ -21,6 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	e2e "k8s.io/kubernetes/test/e2e/framework"
+
+	winc "github.com/openshift/windows-machine-config-operator/ote/test/e2e"
 )
 
 const (
@@ -260,7 +262,7 @@ func newSuppliedBYOHLifecycle(ctx context.Context, core corev1client.CoreV1Inter
 	f := &suppliedBYOHLifecycle{core: core, jobID: job.ID, owner: job.ID + ":" + string(uuid.NewUUID()),
 		noWorkloadsPollInterval: 10 * time.Second, noWorkloadsPollTimeout: 5 * time.Minute}
 	f.checkHost = f.checkHostProcess
-	cm := core.ConfigMaps(wmcoNamespace)
+	cm := core.ConfigMaps(winc.WMCONamespace)
 	var err error
 	if f.pool, err = cm.Get(ctx, suppliedPool, metav1.GetOptions{}); err != nil {
 		return nil, err
@@ -586,7 +588,7 @@ func podToleratesWindowsTaint(tolerations []corev1.Toleration) bool {
 }
 
 func (f *suppliedBYOHLifecycle) authority(ctx context.Context) error {
-	pool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	pool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -616,7 +618,7 @@ func poolReleasedShape(pool, cached *corev1.ConfigMap) bool {
 // instances snapshot and reach releaseOwnership, although the release cleared
 // the pool's owner marker. Mutation paths keep the strict authority.
 func (f *suppliedBYOHLifecycle) authorityUnlessReleased(ctx context.Context) error {
-	pool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	pool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -639,7 +641,7 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 	if err := f.authority(ctx); err != nil {
 		return err
 	}
-	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	cm, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -743,7 +745,7 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 	// The cached instances snapshot keeps the last confirmed state; the pending
 	// mutation stays in wanted, separate from it until the readback distinguishes
 	// committed from not-landed.
-	_, updateErr := f.core.ConfigMaps(wmcoNamespace).Update(ctx, wanted, metav1.UpdateOptions{})
+	_, updateErr := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, wanted, metav1.UpdateOptions{})
 	// Read back even an error: a lost response is not proof that the update did not
 	// happen, and an ambiguous answer must not leak a pending mutation into the
 	// cache. The readback runs under a bounded child context so transient read
@@ -754,7 +756,7 @@ func (f *suppliedBYOHLifecycle) setRegistrationKey(ctx context.Context, key stri
 	var current *corev1.ConfigMap
 	var readErr error
 	for {
-		current, readErr = f.core.ConfigMaps(wmcoNamespace).Get(readCtx, suppliedInstances, metav1.GetOptions{})
+		current, readErr = f.core.ConfigMaps(winc.WMCONamespace).Get(readCtx, suppliedInstances, metav1.GetOptions{})
 		if readErr == nil || readCtx.Err() != nil {
 			break
 		}
@@ -845,7 +847,7 @@ func (f *suppliedBYOHLifecycle) reset(ctx context.Context) error {
 		if err := f.authorityUnlessReleased(ctx); err != nil {
 			return false, err
 		}
-		cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+		cm, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
@@ -944,7 +946,7 @@ func (f *suppliedBYOHLifecycle) registrationConfigMap(ctx context.Context) (*cor
 	if err := f.authorityUnlessReleased(ctx); err != nil {
 		return nil, err
 	}
-	cm, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	cm, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -1469,7 +1471,7 @@ func (f *suppliedBYOHLifecycle) markTeardown(ctx context.Context) error {
 			marked.Annotations = map[string]string{}
 		}
 		marked.Annotations[lifecycleTeardown] = f.owner
-		updated, err := f.core.ConfigMaps(wmcoNamespace).Update(ctx, marked, metav1.UpdateOptions{})
+		updated, err := f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, marked, metav1.UpdateOptions{})
 		if err != nil {
 			return err
 		}
@@ -1650,7 +1652,7 @@ func (f *suppliedBYOHLifecycle) cleanup(ctx context.Context) error {
 }
 
 func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
-	pool, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
+	pool, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedPool, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -1677,7 +1679,7 @@ func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
 		}
 	}
 
-	instances, err := f.core.ConfigMaps(wmcoNamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
+	instances, err := f.core.ConfigMaps(winc.WMCONamespace).Get(ctx, suppliedInstances, metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -1721,7 +1723,7 @@ func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
 		if len(releasedInstances.Annotations) == 0 {
 			releasedInstances.Annotations = nil
 		}
-		updatedInstances, err = f.core.ConfigMaps(wmcoNamespace).Update(ctx, releasedInstances, metav1.UpdateOptions{})
+		updatedInstances, err = f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, releasedInstances, metav1.UpdateOptions{})
 		if err != nil {
 			return err
 		}
@@ -1740,7 +1742,7 @@ func (f *suppliedBYOHLifecycle) releaseOwnership(ctx context.Context) error {
 		if len(releasedPool.Annotations) == 0 {
 			releasedPool.Annotations = nil
 		}
-		updatedPool, err = f.core.ConfigMaps(wmcoNamespace).Update(ctx, releasedPool, metav1.UpdateOptions{})
+		updatedPool, err = f.core.ConfigMaps(winc.WMCONamespace).Update(ctx, releasedPool, metav1.UpdateOptions{})
 		if err != nil {
 			return err
 		}
